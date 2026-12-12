@@ -14,4 +14,6 @@ web/.env
 web/.env.local
 mobile/.expo/
 mobile/.env
+skillbridge-db.dump
+skillbridge-sources.tar.gz
 .DS_Store

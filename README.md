@@ -151,6 +151,21 @@ SkillBridge-AR/
 
 ## Setup and Execution
 
+### Quick start with Docker Compose
+
+Use Docker with the Compose plugin. From the repository root:
+
+```bash
+docker compose -f compose.selfhost.yml up --build --wait
+docker compose -f compose.selfhost.yml exec ollama ollama pull qwen2.5:3b
+```
+
+Open **http://localhost:8080** and follow the [demo walkthrough](docs/demo/README.md). The text model is required for questions and SOP drafts. The first upload also downloads the embedding model. To try optional visual analysis, pull `qwen2.5vl:3b` in the Ollama container. Video transcription downloads Whisper on first use. Allow time, disk space, and internet access for initial image and model downloads. The default Ollama container runs without GPU configuration.
+
+This pilot binds to your own computer. The API has no login, so keep it on loopback and use the sample data until access controls are in place. The stack uses separate volumes from the development database. See [self-hosting and backup instructions](docs/SELF_HOSTING.md) for operation and troubleshooting.
+
+### Manual development setup
+
 ### Prerequisites
 Python, Node.js/npm, Docker, Ollama, and Expo Go or a compatible Expo development environment. Install FFmpeg and FFprobe for visual video analysis.
 
@@ -226,7 +241,7 @@ python -m unittest discover -s tests
 
 From `web/`, run `npm ci`, `npm test`, and `npm run build`.
 
-GitHub Actions runs these checks and exports the Expo iOS and Android bundles on pushes and pull requests. The workflow can also be run manually from the Actions tab.
+GitHub Actions runs these checks, exports the Expo iOS and Android bundles, and smoke tests the self-hosted Docker stack on pushes and pull requests. The workflow can also be run manually from the Actions tab.
 
 ## API Endpoints
 

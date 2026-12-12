@@ -67,3 +67,21 @@ jobs:
       - run: npx --no-install expo export --platform ios --platform android
         env:
           EXPO_OFFLINE: '1'
+
+  selfhost:
+    name: Self-hosted startup
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose -f compose.selfhost.yml up --build --wait --wait-timeout 180
+      - name: Check the dashboard, API, and demo download
+        run: |
+          curl --fail --silent --show-error http://localhost:8080/ | grep -i 'SkillBridge'
+          curl --fail --silent --show-error http://localhost:8080/api/health | python -c 'import json, sys; assert json.load(sys.stdin)["status"] == "ok"'
+          curl --fail --silent --show-error http://localhost:8080/api/sources | python -c 'import json, sys; assert json.load(sys.stdin) == []'
+          curl --fail --silent --show-error http://localhost:8080/demo-work-instruction.pdf | python -c 'import sys; assert sys.stdin.buffer.read().startswith(b"%PDF-")'
+      - if: failure()
+        run: docker compose -f compose.selfhost.yml logs --no-color
+      - if: always()
+        run: docker compose -f compose.selfhost.yml down --volumes

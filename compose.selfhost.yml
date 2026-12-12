@@ -1,0 +1,58 @@
+name: skillbridge-pilot
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: skillbridge
+      POSTGRES_PASSWORD: skillbridge_pilot_local
+      POSTGRES_DB: skillbridge
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -U, skillbridge, -d, skillbridge]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  ollama:
+    image: ollama/ollama:latest
+    volumes:
+      - ollama_models:/root/.ollama
+  api:
+    build:
+      context: .
+      dockerfile: deploy/api.Dockerfile
+    environment:
+      DATABASE_URL: postgresql+psycopg://skillbridge:skillbridge_pilot_local@db:5432/skillbridge
+      STORAGE_DIR: /data
+      HF_HOME: /model-cache
+      OLLAMA_URL: http://ollama:11434/api/generate
+    volumes:
+      - source_data:/data
+      - model_cache:/model-cache
+    depends_on:
+      db:
+        condition: service_healthy
+      ollama:
+        condition: service_started
+    healthcheck:
+      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://localhost:8000/api/health', timeout=4)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+  web:
+    build:
+      context: .
+      dockerfile: deploy/web.Dockerfile
+    ports:
+      - "127.0.0.1:${SKILLBRIDGE_PORT:-8080}:8080"
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  db_data:
+  ollama_models:
+  source_data:
+  model_cache:

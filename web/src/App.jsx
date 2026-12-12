@@ -6,7 +6,7 @@ import {
   ShieldCheck, Smartphone, Upload, Video, X, XCircle, Wrench
 } from 'lucide-react';
 
-const API = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+const API = import.meta.env.VITE_API_URL ?? 'http://localhost:8000';
 const AR_URL = import.meta.env.VITE_AR_URL || 'http://localhost:8080/ar/';
 const NAV = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
