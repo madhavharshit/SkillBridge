@@ -691,7 +691,7 @@ def create_draft(
         logger.error("Source isolation failure while drafting: selected_source_id=%s", source.id)
         raise HTTPException(500,"Source evidence could not be isolated safely. No SOP was created.")
     try:
-        data = draft_procedure(source.filename, excerpts, output_language=language)
+        data = draft_procedure(source.filename, excerpts, output_language=language, document_source=True)
     except ValueError as exc:
         logger.warning("SOP draft refused: source_id=%s reason=%s", source.id, str(exc))
         raise HTTPException(422, str(exc)) from exc

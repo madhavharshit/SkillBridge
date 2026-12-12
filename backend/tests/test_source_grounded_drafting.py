@@ -1,3 +1,4 @@
+import json
 import sys
 import unittest
 from types import SimpleNamespace, ModuleType
@@ -16,6 +17,23 @@ from sqlalchemy.orm import Session
 
 
 class DraftGroundingTests(unittest.TestCase):
+    @patch("app.ai.ollama")
+    def test_written_procedure_retries_a_false_refusal_with_page_evidence(self, ollama):
+        excerpt = {"text": "Inspect the label. Read the printed code and compare it with the sample.",
+                   "source_ref": "manual.pdf · page 1"}
+        accepted = {"title": "Inspect the label", "description": "Inspect the printed label.",
+                    "tools": [], "warnings": [], "evidence_quality": "sufficient",
+                    "insufficient_evidence": False, "reason": "",
+                    "steps": [{"instruction": "Inspect the label.", "source_ref": excerpt["source_ref"]}]}
+        ollama.side_effect = [
+            '{"evidence_quality":"unusable","insufficient_evidence":true,"reason":"No actions found."}',
+            json.dumps(accepted),
+        ]
+        result = draft_procedure("manual.pdf", [excerpt], document_source=True)
+        self.assertEqual(result["steps"][0]["source_ref"], excerpt["source_ref"])
+        self.assertEqual(ollama.call_count, 2)
+        self.assertIn(excerpt["text"], ollama.call_args.args[0])
+
     def setUp(self):
         self.excerpts = [{
             "text": "ドリルの電源を切り、チャックとドリルビットに損傷がないか確認します。ドリルの電源を切り、チャックとドリルビットに損傷がないか確認します。操作前に周囲を確認します。",
