@@ -246,3 +246,7 @@ GitHub Actions runs these checks and exports the Expo iOS and Android bundles on
 
 See `http://localhost:8000/docs` for request formats and response schemas.
 
+## License
+
+SkillBridge's original source code and documentation are available under the [MIT License](LICENSE). Dependencies, model weights, trademarks, and third-party media retain their own terms. Uploading a document or recording does not grant anyone else a license to it.
+
