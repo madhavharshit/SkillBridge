@@ -62,7 +62,7 @@ flowchart TD
     G[React Dashboard] <--> H[FastAPI Backend]
     H --> F
     F --> I[Context-Based Q&A]
-    F --> J[Draft SOP Generation]
+    E --> J[Source-Based SOP Drafting]
 
     J --> K[Expert Review]
     K --> L{Approved?}
@@ -113,7 +113,7 @@ flowchart LR
 1. **Capture:** Upload a technical PDF or training video.
 2. **Process:** Extract document text or transcribe video speech, then create searchable embeddings.
 3. **Retrieve:** Find relevant source passages or timestamped transcript segments for user questions.
-4. **Generate:** Use retrieved context to draft a structured SOP.
+4. **Generate:** Draft an SOP from the selected manual or the selected video's stored transcript. Visual analysis is available separately in the dashboard.
 5. **Review:** A human reviewer verifies and edits the procedure before approval.
 6. **Train:** Workers access approved procedures through the mobile app.
 7. **Guide and track:** AR displays contextual instructions, while the app records training progress.
@@ -124,7 +124,7 @@ flowchart LR
 PDF text is extracted, divided into chunks, embedded, and indexed in FAISS. User questions retrieve relevant chunks that provide context for the language model's answer.
 
 ### Video RAG
-Whisper-based transcription extracts spoken content with timestamps. Transcript segments are indexed for semantic retrieval and can be used for question answering and SOP drafting.
+Whisper-based transcription extracts spoken content with timestamps. Transcript segments are indexed for semantic retrieval and are the sole evidence for video SOP drafting. A video can be drafted before visual analysis runs. When the transcript lacks actionable instructions, the backend refuses to create a draft. See [the local video analysis guide](backend/MULTIMODAL_VIDEO.md) for the optional visual timeline.
 
 ### SOP Review
 Generated procedures are stored as drafts. Reviewers can edit procedure details, tools, warnings, and steps before approving or rejecting them. Only approved procedures are exposed through the training library.
@@ -152,7 +152,7 @@ SkillBridge-AR/
 ## Setup and Execution
 
 ### Prerequisites
-Python, Node.js/npm, Docker, Ollama, and Expo Go or a compatible Expo development environment.
+Python, Node.js/npm, Docker, Ollama, and Expo Go or a compatible Expo development environment. Install FFmpeg and FFprobe for visual video analysis.
 
 ### 1. Start PostgreSQL
 
@@ -169,10 +169,11 @@ cd backend
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-uvicorn main:app --reload --host 0.0.0.0 --port 8000
+cp -n .env.example .env
+python -m uvicorn app.main:app --env-file .env --reload --host 0.0.0.0 --port 8000
 ```
 
-Use the configured startup command if your backend entry point differs. API documentation: `http://localhost:8000/docs`
+Start Ollama and install the models selected in `backend/.env`. The defaults are `qwen2.5:3b` for text generation and `qwen2.5vl:3b` for visual analysis. API documentation is at `http://localhost:8000/docs`.
 
 ### 3. Start the web dashboard
 
@@ -213,6 +214,19 @@ npx expo start --lan -c
 Configure the mobile backend URL using your computer's LAN IP address, not `localhost`.
 
 Keep environment variables in local `.env` files and do not commit secrets. Follow the project's `.env.example` files for the exact configuration names.
+
+## Local checks
+
+From `backend/`, activate the virtual environment and run the isolated test suite. The workflow tests use a temporary database and mocked model calls.
+
+```bash
+python -m pip install -r requirements-test.txt
+python -m unittest discover -s tests
+```
+
+From `web/`, run `npm ci`, `npm test`, and `npm run build`.
+
+GitHub Actions runs these checks and exports the Expo iOS and Android bundles on pushes and pull requests. The workflow can also be run manually from the Actions tab.
 
 ## API Endpoints
 

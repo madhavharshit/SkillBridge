@@ -32,7 +32,7 @@ class VideoSOPEvidenceError(ValueError):
         self.status_code = status_code
 
 
-def assemble_transcript_sop_evidence(db, source: Source) -> dict:
+def assemble_transcript_sop_evidence(db, source: Source, output_language: str = "en") -> dict:
     """Assemble only the selected video's persisted transcript for SOP drafting.
 
     Video observations, analysis status, expert records and retrieved references are
@@ -82,6 +82,7 @@ def assemble_transcript_sop_evidence(db, source: Source) -> dict:
     digest_source = {
         "prompt_version": TRANSCRIPT_ONLY_PROMPT_VERSION,
         "source_id": source.id,
+        "output_language": output_language,
         "transcript": transcript,
     }
     digest = hashlib.sha256(json.dumps(

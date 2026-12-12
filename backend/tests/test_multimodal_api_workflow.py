@@ -171,6 +171,26 @@ class MultimodalWorkflowTests(unittest.TestCase):
             self.assertEqual(before["action_evidence"], after["action_evidence"])
             self.assertEqual(before["counts"], {"transcript_segments": 2})
 
+    def test_video_draft_reuses_only_the_requested_output_language(self):
+        with SessionLocal() as db:
+            source, _, _, _ = self._add_video_evidence(db)
+
+            def generate(_source_name, excerpts, output_language, **_kwargs):
+                return {"title": {"en": "Inspect the joint", "ja": "接合部の点検"}[output_language],
+                        "description": "Draft for review.", "tools": [], "warnings": [],
+                        "steps": [{"instruction": excerpts[0]["text"]}]}
+
+            with patch("app.main.draft_procedure", side_effect=generate) as model:
+                english = create_draft(source.id, "en", db)
+                japanese = create_draft(source.id, "ja", db)
+                repeated = create_draft(source.id, "ja", db)
+
+            self.assertEqual(japanese["title"], "接合部の点検")
+            self.assertNotEqual(english["id"], japanese["id"])
+            self.assertEqual(japanese["id"], repeated["id"])
+            self.assertTrue(repeated["generation"]["reused_existing_draft"])
+            self.assertEqual(model.call_count, 2)
+
     def test_expert_answer_is_saved_without_creating_individual_proposal_or_procedure(self):
         with SessionLocal() as db:
             source = Source(id=91, source_type="video", filename="training.mp4", file_path="/unused/training.mp4")

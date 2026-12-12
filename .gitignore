@@ -1,6 +1,7 @@
 # Python
 backend/.venv/
-backend/__pycache__/
+__pycache__/
+*.py[cod]
 backend/.env
 backend/storage/
 backend/.pytest_cache/
@@ -9,5 +10,8 @@ node_modules/
 web/node_modules/
 mobile/node_modules/
 web/dist/
+web/.env
+web/.env.local
 mobile/.expo/
+mobile/.env
 .DS_Store

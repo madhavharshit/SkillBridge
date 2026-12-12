@@ -40,7 +40,7 @@ FFmpeg must be installed and on `PATH`. Original videos remain under `STORAGE_DI
 - `POST /api/video-expert-questions/{question_id}/proposal` copies a saved answer verbatim into a traceable improvement proposal. `POST /api/sop-improvement-proposals/{proposal_id}/submit` creates a normal draft procedure for the existing review studio. It is never approved automatically.
 - Legacy knowledge-discovery question, answer, synthesis, and decision-record endpoints remain available.
 
-The React Expert Knowledge page displays real stages, counts, warnings, thumbnails, action windows, comparisons, expert questions, and proposal state. Video upload retains the source if local transcription fails; the user can still request video-only analysis. A failed or empty transcript is reported as such and is never presented as successful transcription.
+The React Video Analysis page displays progress, warnings, frames, action windows, and comparisons. It also offers a separate full-video SOP draft action. That action uses the selected video's stored transcript and remains available regardless of visual analysis status. Expert questions and proposals remain available through their historical API endpoints. If transcription fails, the original upload is retained and visual analysis remains available.
 
 Existing document/video RAG, SOP drafting and human review, approved-only training, mobile progress, and AR integration remain on their existing endpoints. AI visual observations remain unverified evidence and are not instructions or safety approval.
 
@@ -50,7 +50,7 @@ From `backend/`, start the API using the project's existing environment:
 
 ```sh
 . .venv/bin/activate
-python -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+python -m uvicorn app.main:app --env-file .env --reload --host 0.0.0.0 --port 8000
 ```
 
 After analysis, inspect `GET /api/sources/{source_id}/video-analysis`, `GET /api/sources/{source_id}/evidence-timeline`, and `GET /api/sources/{source_id}/knowledge-discovery`. Backend logs include each stage and run metrics. Increase the relevant frame budget or screening limits in the local environment before requesting a new run with `force=true` if additional visual coverage is needed.

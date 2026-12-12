@@ -338,7 +338,7 @@ def _video_sop_response(procedure, version, evidence, reused: bool):
 
 def _create_video_sop_draft(source: Source, language: str, db: Session):
     try:
-        evidence = assemble_transcript_sop_evidence(db, source)
+        evidence = assemble_transcript_sop_evidence(db, source, output_language=language)
     except VideoSOPEvidenceError as exc:
         logger.info("Full-video SOP refused: source_id=%s status=%s reason_category=%s",
                     source.id, exc.status_code, "transcript_evidence_unavailable")
