@@ -1,13 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import {
-  ActivityIndicator, Alert, Linking, ScrollView, StatusBar, StyleSheet,
-  Text, TouchableOpacity, View,
+  ActivityIndicator, Alert, Keyboard, Linking, ScrollView, StatusBar, StyleSheet,
+  Text, TextInput, TouchableOpacity, View,
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 
 const API = (process.env.EXPO_PUBLIC_API_URL || 'http://localhost:8000').replace(/\/$/, '');
 const AR = (process.env.EXPO_PUBLIC_AR_URL || 'http://localhost:8080/ar/').replace(/\/$/, '') + '/';
+
+const correctAnswer = 'Stop and ask the trainer / follow escalation process';
 
 function asText(value) {
   if (value === null || value === undefined) return '';
@@ -34,7 +36,10 @@ async function post(path, payload) {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
   });
   const body = await response.json();
-  if (!response.ok) throw new Error(body.detail || 'API request failed');
+  if (!response.ok) {
+    const detail = Array.isArray(body.detail) ? body.detail.map((issue) => issue.msg).join(' ') : body.detail;
+    throw new Error(detail || 'API request failed');
+  }
   return body;
 }
 
@@ -48,6 +53,10 @@ function AppContent() {
   const [checked, setChecked] = useState([]);
   const [quiz, setQuiz] = useState('');
   const [quizDone, setQuizDone] = useState(false);
+  const [trainee, setTrainee] = useState('');
+  const passed = quizDone && quiz === correctAnswer;
+  const total = selected?.steps?.length || 0;
+  const complete = total > 0 && checked.length === total && passed;
   const [scan, setScan] = useState(false);
   const [permission, requestPermission] = useCameraPermissions();
 
@@ -58,8 +67,9 @@ function AppContent() {
     finally { setLoading(false); }
   };
   useEffect(() => { load(); }, []);
-  const begin = (procedure) => { setSelected(procedure); setStep(0); setChecked([]); setQuiz(''); setQuizDone(false); };
-  const markStep = () => setChecked((items) => items.includes(step) ? items : [...items, step]);
+  const begin = (procedure) => { setSelected(procedure); setTrainee(''); setStep(0); setChecked([]); setQuiz(''); setQuizDone(false); };
+  const markStep = () => setChecked((items) =>
+    items.includes(step) ? items.filter((index) => index !== step) : [...items, step]);
   const launchAR = () => {
     const instruction = asText(selected?.steps?.[step]?.instruction) || 'Follow the approved procedure';
     const warning = asText(selected?.warnings?.[0]) || 'Follow site safety requirements';
@@ -68,19 +78,21 @@ function AppContent() {
     Linking.openURL(url).catch(() => Alert.alert('AR unavailable', 'Check the configured AR webpage URL.'));
   };
   const saveProgress = async () => {
-    if (!selected) return;
+    if (!selected || saving || !total) return;
+    Keyboard.dismiss();
     setSaving(true);
     try {
-      await post('/api/training/progress', {
+      const saved = await post('/api/training/progress', {
         procedure_id: selected.id,
-        trainee_name: 'Demo Trainee',
+        expected_updated_at: selected.updated_at,
+        trainee_name: trainee.trim() || 'Demo Trainee',
         completed_steps: checked.length,
-        total_steps: selected.steps?.length || 0,
-        quiz_score: quizDone && quiz === 'Stop and ask the trainer / follow escalation process' ? 100 : 0,
-        completed: checked.length === (selected.steps?.length || 0) && (selected.steps?.length || 0) > 0
-          && quizDone && quiz === 'Stop and ask the trainer / follow escalation process',
+        total_steps: total,
+        quiz_score: passed ? 100 : 0,
+        completed: complete,
       });
-      Alert.alert('Progress saved', 'Training progress was saved to SkillBridge AR.');
+      Alert.alert('Progress saved',
+        `Record #${saved.id} · ${saved.trainee_name}\n${saved.completed_steps}/${saved.total_steps} steps · Quiz ${saved.quiz_score}%\n${saved.completed ? 'Completed' : 'In progress'}`);
     } catch (err) { Alert.alert('Could not save', err.message); }
     finally { setSaving(false); }
   };
@@ -98,7 +110,7 @@ function AppContent() {
   </SafeAreaView>;
 
   return <SafeAreaView style={styles.root} edges={['top', 'left', 'right']}><StatusBar barStyle="dark-content" backgroundColor={colors.paper}/>
-    <ScrollView contentContainerStyle={styles.container} keyboardShouldPersistTaps="handled">
+    <ScrollView contentContainerStyle={styles.container} automaticallyAdjustKeyboardInsets keyboardShouldPersistTaps="handled">
       <View style={styles.header}><View style={styles.brandRow}><View style={styles.brandMark}><View/><View/><View/></View><View><Text style={styles.kicker}>INDUSTRIAL KNOWLEDGE</Text><Text style={styles.title}>SkillBridge</Text></View></View><TouchableOpacity accessibilityRole="button" accessibilityLabel="Scan machine QR code" style={styles.scanButton} onPress={openScanner}><Text style={styles.scanIcon}>⌗</Text><Text style={styles.scanButtonText}>Scan QR</Text></TouchableOpacity></View>
       {!selected ? <>
         <View style={styles.intro}><Text style={styles.eyebrow}>TRAINING LIBRARY</Text><Text style={styles.heading}>Learn from verified expertise.</Text><Text style={styles.introText}>Step-by-step guidance from procedures approved by experienced reviewers.</Text></View>
@@ -110,7 +122,7 @@ function AppContent() {
         </TouchableOpacity>) : !error ? <View style={styles.empty}><View style={styles.emptyGlyph}>✓</View><Text style={styles.emptyTitle}>No published procedures yet</Text><Text style={styles.body}>Once a source is reviewed and approved in the dashboard, its training steps will appear here.</Text></View> : null}
         <View style={styles.footer}><Text style={styles.footerBrand}>SKILLBRIDGE AR</Text><Text style={styles.footerText}>Use current site procedures and safety requirements.</Text></View>
       </> : <>
-        <TouchableOpacity accessibilityRole="button" onPress={() => setSelected(null)} style={styles.backButton}><Text style={styles.backText}>‹  Training library</Text></TouchableOpacity>
+        <TouchableOpacity accessibilityRole="button" disabled={saving} onPress={() => setSelected(null)} style={styles.backButton}><Text style={styles.backText}>‹  Training library</Text></TouchableOpacity>
         <View style={styles.trainingHeader}><View style={styles.listMeta}><Text style={styles.approvedTag}>EXPERT-APPROVED</Text><Text style={styles.sopId}>SOP {selected.id}</Text></View><Text style={styles.procTitle}>{asText(selected.title)}</Text><Text style={styles.body}>{asText(selected.description)}</Text></View>
         <View style={styles.progressCard}><View style={styles.progressTop}><Text style={styles.progressLabel}>YOUR PROGRESS</Text><Text style={styles.progressValue}>{checked.length} / {selected.steps?.length || 0} steps</Text></View><View style={styles.progressTrack}><View style={[styles.progressFill, { width: `${selected.steps?.length ? checked.length / selected.steps.length * 100 : 0}%` }]}/></View></View>
         {Array.isArray(selected.tools) && selected.tools.length > 0 && <View style={styles.infoCard}><Text style={styles.cardLabel}>REQUIRED TOOLS</Text><Text style={styles.toolText}>{selected.tools.map(asText).filter(Boolean).join('  ·  ')}</Text></View>}
@@ -118,7 +130,17 @@ function AppContent() {
         <View style={styles.stepCard}><View style={styles.stepHead}><Text style={styles.stepCount}>STEP {selected.steps?.length ? step + 1 : 0} / {selected.steps?.length || 0}</Text><Text style={styles.stepPosition}>{selected.steps?.length ? `${Math.round((step + 1) / selected.steps.length * 100)}%` : ''}</Text></View><View style={styles.stepDivider}/><Text style={styles.stepText}>{asText(selected.steps?.[step]?.instruction) || 'No step available. Return to the review studio for procedure updates.'}</Text>{selected.steps?.[step]?.source_ref || selected.steps?.[step]?.timestamp ? <Text style={styles.meta}>Source: {asText(selected.steps?.[step]?.source_ref) || 'Procedure reference'}{selected.steps?.[step]?.timestamp ? ` · ${asText(selected.steps[step].timestamp)}` : ''}</Text> : null}<TouchableOpacity accessibilityRole="checkbox" accessibilityState={{ checked: checked.includes(step) }} style={styles.checkRow} onPress={markStep}><View style={[styles.checkbox, checked.includes(step) && styles.checkboxOn]}><Text style={styles.checkboxTick}>{checked.includes(step) ? '✓' : ''}</Text></View><Text style={styles.checkText}>I have reviewed this step</Text></TouchableOpacity></View>
         <View style={styles.stepButtons}><TouchableOpacity accessibilityRole="button" disabled={step === 0} style={[styles.secondary, step === 0 && styles.disabled]} onPress={() => setStep(step - 1)}><Text style={styles.secondaryText}>Previous</Text></TouchableOpacity><TouchableOpacity accessibilityRole="button" disabled={step >= (selected.steps?.length || 0) - 1} style={[styles.primary, step >= (selected.steps?.length || 0) - 1 && styles.disabled]} onPress={() => setStep(step + 1)}><Text style={styles.primaryText}>Next step  →</Text></TouchableOpacity></View>
         <TouchableOpacity accessibilityRole="button" style={styles.arButton} onPress={launchAR}><View style={styles.arIcon}><Text style={styles.arIconText}>◎</Text></View><View style={styles.arCopy}><Text style={styles.arTitle}>Open camera AR guidance</Text><Text style={styles.arHint}>View this instruction in the configured experience</Text></View><Text style={styles.arArrow}>↗</Text></TouchableOpacity>
-        <View style={styles.quizCard}><Text style={styles.cardLabel}>KNOWLEDGE CHECK</Text><Text style={styles.quizQuestion}>If an instruction is unclear or conditions differ, what should you do?</Text>{['Guess the next step', 'Stop and ask the trainer / follow escalation process', 'Skip the instruction'].map((option) => <TouchableOpacity accessibilityRole="radio" accessibilityState={{ selected: quiz === option }} key={option} style={[styles.option, quiz === option && styles.optionSelected]} onPress={() => { setQuiz(option); setQuizDone(false); }}><View style={styles.radio}>{quiz === option ? <View style={styles.radioDot}/> : null}</View><Text style={styles.optionText}>{option}</Text></TouchableOpacity>)}{quizDone ? <View style={quiz.startsWith('Stop') ? styles.correct : styles.incorrect}><Text style={styles.feedbackText}>{quiz.startsWith('Stop') ? 'Correct. Follow the site escalation process.' : 'Review the procedure and consult an expert when uncertain.'}</Text></View> : null}<TouchableOpacity accessibilityRole="button" disabled={!quiz} style={[styles.checkAnswer, !quiz && styles.disabled]} onPress={() => setQuizDone(true)}><Text style={styles.checkAnswerText}>Check answer</Text></TouchableOpacity></View>
+        <View style={styles.quizCard}><Text style={styles.cardLabel}>KNOWLEDGE CHECK</Text><Text style={styles.quizQuestion}>If an instruction is unclear or conditions differ, what should you do?</Text>{['Guess the next step', correctAnswer, 'Skip the instruction'].map((option) => <TouchableOpacity accessibilityRole="radio" accessibilityState={{ selected: quiz === option }} key={option} style={[styles.option, quiz === option && styles.optionSelected]} onPress={() => { setQuiz(option); setQuizDone(false); }}><View style={styles.radio}>{quiz === option ? <View style={styles.radioDot}/> : null}</View><Text style={styles.optionText}>{option}</Text></TouchableOpacity>)}{quizDone ? <View style={passed ? styles.correct : styles.incorrect}><Text style={styles.feedbackText}>{passed ? 'Correct. Follow the site escalation process.' : 'Review the procedure and consult an expert when uncertain.'}</Text></View> : null}<TouchableOpacity accessibilityRole="button" disabled={!quiz} style={[styles.checkAnswer, !quiz && styles.disabled]} onPress={() => setQuizDone(true)}><Text style={styles.checkAnswerText}>Check answer</Text></TouchableOpacity></View>
+        <View style={styles.trainee}>
+          <Text style={styles.cardLabel}>TRAINEE ALIAS · OPTIONAL</Text>
+          <TextInput accessibilityLabel="Trainee alias" style={styles.traineeInput} placeholder="Demo Trainee"
+            placeholderTextColor="#647488" value={trainee} onChangeText={setTrainee}
+            maxLength={120} editable={!saving} autoCorrect={false} autoComplete="off" returnKeyType="done"/>
+          <Text style={styles.saveHint}>Visible on the dashboard. Use an alias instead of personal details.</Text>
+          <Text accessibilityLiveRegion="polite" style={styles.saveHint}>{complete
+            ? 'Ready to save as completed.'
+            : 'Saving will record partial progress. Review every step and pass the knowledge check to complete training.'}</Text>
+        </View>
         <TouchableOpacity accessibilityRole="button" disabled={saving || !selected.steps?.length} style={[styles.saveButton, (saving || !selected.steps?.length) && styles.disabled]} onPress={saveProgress}>{saving ? <ActivityIndicator color="#fff"/> : <Text style={styles.primaryText}>Save training progress</Text>}</TouchableOpacity>
       </>}
     </ScrollView>
@@ -127,6 +149,12 @@ function AppContent() {
 
 const colors = { paper: '#f4f6f8', ink: '#202c3b', muted: '#798698', teal: '#247d78', line: '#e4e9ee' };
 const styles = StyleSheet.create({
+  trainee: { marginTop: 16, gap: 8 },
+  traineeInput: {
+    minHeight: 48, fontSize: 15, paddingHorizontal: 12, backgroundColor: '#fff', color: '#203448',
+    borderColor: '#c8d3dc', borderWidth: 1, borderRadius: 6,
+  },
+  saveHint: { fontSize: 12, lineHeight: 18, color: '#52687c' },
   root: { flex: 1, backgroundColor: colors.paper }, container: { paddingHorizontal: 18, paddingTop: 8, paddingBottom: 34 },
   header: { minHeight: 56, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 19 }, brandRow: { flexDirection: 'row', alignItems: 'center', gap: 9 }, brandMark: { width: 30, height: 30, borderWidth: 1, borderColor: '#bed2cf', borderRadius: 7, alignItems: 'flex-end', justifyContent: 'center', flexDirection: 'row', gap: 3, padding: 6 },
   kicker: { fontSize: 8, letterSpacing: 1.1, fontWeight: '700', color: '#81909d' }, title: { fontSize: 17, fontWeight: '800', color: '#182b3d', marginTop: 2 }, scanButton: { minHeight: 42, borderRadius: 6, paddingHorizontal: 11, flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: '#e8f2f1', borderWidth: 1, borderColor: '#dceae8' }, scanIcon: { fontSize: 17, color: '#347d77' }, scanButtonText: { fontSize: 10, fontWeight: '700', color: '#286c67' },

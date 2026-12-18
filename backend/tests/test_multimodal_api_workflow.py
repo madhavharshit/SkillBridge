@@ -721,5 +721,81 @@ class MultimodalWorkflowTests(unittest.TestCase):
             self.assertTrue(any(window.summary for window in windows))
 
 
+class TrainingWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(app)
+        self.addCleanup(self.client.close)
+        with SessionLocal() as db:
+            procedure = Procedure(title="Card inspection", steps_json=json.dumps([
+                {"instruction": "Read the card."}, {"instruction": "Compare the label."},
+            ]))
+            db.add(procedure)
+            db.commit()
+            self.pid = procedure.id
+        self.path = f"/api/procedures/{self.pid}"
+        self.progress = dict(procedure_id=self.pid, trainee_name="  Pilot A  ", completed_steps=2,
+                             total_steps=2, quiz_score=100, completed=True)
+
+    def review(self, **extra):
+        return self.client.post(self.path + "/review", json={"action": "approve", **extra})
+
+    def save(self, **extra):
+        return self.client.post("/api/training/progress", json={**self.progress, **extra})
+
+    def records(self):
+        return [r for r in self.client.get("/api/training/progress").json() if r["procedure_id"] == self.pid]
+
+    def test_only_approved_training_can_record_partial_and_complete_saves(self):
+        self.assertEqual(self.save().status_code, 404)
+        self.assertEqual(self.review().status_code, 200)
+        partial = self.save(completed_steps=1, completed=False)
+        self.assertEqual(partial.status_code, 200)
+        pending = self.save(quiz_score=0, completed=False)
+        self.assertEqual(pending.status_code, 200)
+        complete = self.save()
+        self.assertEqual(complete.status_code, 200)
+        rows = self.records()
+        self.assertEqual([r["id"] for r in rows], [complete.json()["id"], pending.json()["id"], partial.json()["id"]])
+        self.assertEqual([r["completed"] for r in rows], [True, False, False])
+        self.assertEqual(rows[0]["trainee_name"], "Pilot A")
+        self.assertTrue(rows[0]["created_at"])
+        self.client.post(self.path + "/review", json={"action": "reject"})
+        self.assertEqual(self.save().status_code, 404)
+        self.assertEqual(self.records(), rows)
+
+    def test_impossible_progress_is_never_persisted(self):
+        self.review()
+        for invalid in (dict(completed_steps=-1), dict(completed_steps=3), dict(quiz_score=-1),
+                        dict(quiz_score=101), dict(trainee_name="  "), dict(trainee_name="x" * 121),
+                        dict(completed_steps=1), dict(quiz_score=0), dict(quiz_score=99)):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.save(**invalid).status_code, 422)
+        self.assertEqual(self.save(total_steps=1, completed_steps=1).status_code, 409)
+        self.assertEqual(self.records(), [])
+
+    def test_stale_edits_approval_and_training_are_blocked_even_when_counts_match(self):
+        old = self.review().json()["updated_at"]
+        self.assertEqual(self.save(expected_updated_at=old).status_code, 200)
+        change = {"title": "New version", "expected_updated_at": old,
+                  "steps": [{"instruction": "Check the card."}, {"instruction": "Check the date."}]}
+        edited = self.client.put(self.path, json=change).json()
+        self.assertEqual(edited["status"], "draft")
+        self.assertEqual(self.client.put(self.path, json=change).status_code, 409)
+        self.assertEqual(self.review(expected_updated_at=old).status_code, 409)
+        self.assertEqual(self.save().status_code, 404)
+        approved = self.review(expected_updated_at=edited["updated_at"]).json()
+        self.assertEqual(self.save(expected_updated_at=old).status_code, 409)
+        self.assertEqual(len(self.records()), 1)
+        self.assertEqual(self.save(expected_updated_at=approved["updated_at"]).status_code, 200)
+
+    def test_incomplete_drafts_are_editable_but_cannot_be_published(self):
+        for title, steps in ((" ", [{"instruction": "Check."}]), ("Inspect", []),
+                             ("Inspect", [{"instruction": "  "}])):
+            self.assertEqual(self.client.put(self.path, json={"title": title, "steps": steps}).status_code, 200)
+            self.assertEqual(self.review().status_code, 422)
+            self.assertEqual(self.client.get(self.path).json()["status"], "draft")
+            self.assertNotIn(self.pid, [p["id"] for p in self.client.get("/api/training/procedures").json()])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -715,10 +715,34 @@ def get_procedure(procedure_id:int, db: Session=Depends(get_db)):
     if not p: raise HTTPException(404,"Procedure not found.")
     return procedure_out(p)
 
+def _current_procedure(db, procedure_id, expected_updated_at, *, training=False):
+    # Keep the revision check and write together, including during concurrent review.
+    procedure = db.get(Procedure, procedure_id, with_for_update=True, populate_existing=True)
+    if training and (not procedure or procedure.status != "approved"):
+        raise HTTPException(404, "Approved procedure not found. Refresh the training library.")
+    if not procedure:
+        raise HTTPException(404, "Procedure not found.")
+    if expected_updated_at is not None and expected_updated_at != procedure.updated_at:
+        raise HTTPException(409, "This procedure has changed. Refresh and reopen it before continuing.")
+    return procedure
+
+
+def _training_step_count(procedure):
+    try:
+        steps = json.loads(procedure.steps_json or "[]")
+    except json.JSONDecodeError as exc:
+        raise HTTPException(422, "The saved instructions could not be read. Ask a reviewer to check them.") from exc
+    if not procedure.title.strip() or not isinstance(steps, list) or not steps or any(
+        not isinstance(step, dict) or not isinstance(step.get("instruction"), str)
+        or not step["instruction"].strip() for step in steps
+    ):
+        raise HTTPException(422, "Training requires a title and at least one step. Fill in every instruction.")
+    return len(steps)
+
+
 @app.put("/api/procedures/{procedure_id}")
 def update_procedure(procedure_id:int, body:ProcedureUpdate, db: Session=Depends(get_db)):
-    p=db.get(Procedure,procedure_id)
-    if not p: raise HTTPException(404,"Procedure not found.")
+    p = _current_procedure(db, procedure_id, body.expected_updated_at)
     if p.status=="approved":
         p.status="draft" # changing an approved SOP forces a new review
         for draft_version in db.query(VideoSOPDraftVersion).filter_by(procedure_id=p.id).all():
@@ -731,10 +755,11 @@ def update_procedure(procedure_id:int, body:ProcedureUpdate, db: Session=Depends
 
 @app.post("/api/procedures/{procedure_id}/review")
 def review_procedure(procedure_id:int, body:ReviewRequest, db: Session=Depends(get_db)):
-    p=db.get(Procedure,procedure_id)
-    if not p: raise HTTPException(404,"Procedure not found.")
+    p = _current_procedure(db, procedure_id, body.expected_updated_at)
     action=body.action.lower().strip()
     if action not in {"approve","reject"}: raise HTTPException(400,"action must be approve or reject")
+    if action == "approve":
+        _training_step_count(p)
     p.status="approved" if action=="approve" else "rejected"; p.rejection_note=body.note if action=="reject" else ""; p.updated_at=datetime.now(timezone.utc)
     for proposal in db.query(SOPImprovementProposal).filter_by(procedure_id=p.id).all():
         proposal.status = "approved" if action == "approve" else "rejected"
@@ -749,14 +774,26 @@ def published_procedures(db: Session=Depends(get_db)):
     return [procedure_out(p) for p in db.query(Procedure).filter(Procedure.status=="approved").order_by(Procedure.updated_at.desc()).all()]
 
 @app.post("/api/training/progress")
-def save_progress(body:ProgressRequest, db:Session=Depends(get_db)):
-    p=db.get(Procedure,body.procedure_id)
-    if not p or p.status!="approved": raise HTTPException(404,"Approved procedure not found.")
-    row=TrainingProgress(procedure_id=p.id,trainee_name=body.trainee_name,completed_steps=body.completed_steps,total_steps=body.total_steps,quiz_score=body.quiz_score,completed=body.completed)
-    db.add(row); db.commit(); db.refresh(row)
+def save_progress(body: ProgressRequest, db: Session = Depends(get_db)):
+    procedure = _current_procedure(db, body.procedure_id, body.expected_updated_at, training=True)
+    total = _training_step_count(procedure)
+    if body.total_steps is not None and body.total_steps != total:
+        raise HTTPException(409, "The step count has changed. Refresh and reopen the approved procedure.")
+    if body.completed_steps > total:
+        raise HTTPException(422, "Reviewed steps cannot exceed the approved step count.")
+    if body.completed and (body.completed_steps != total or body.quiz_score != 100):
+        raise HTTPException(422, "Review every step and pass the knowledge check to finish training.")
+    row = TrainingProgress(
+        procedure_id=procedure.id, trainee_name=body.trainee_name,
+        completed_steps=body.completed_steps, total_steps=total,
+        quiz_score=body.quiz_score, completed=body.completed,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
     return {"id":row.id,"procedure_id":row.procedure_id,"trainee_name":row.trainee_name,"completed_steps":row.completed_steps,"total_steps":row.total_steps,"quiz_score":row.quiz_score,"completed":row.completed}
 
 @app.get("/api/training/progress")
 def get_progress(db:Session=Depends(get_db)):
-    rows=db.query(TrainingProgress).order_by(TrainingProgress.created_at.desc()).limit(100).all()
+    rows = db.query(TrainingProgress).order_by(TrainingProgress.created_at.desc(), TrainingProgress.id.desc()).limit(100).all()
     return [{"id":r.id,"procedure_id":r.procedure_id,"trainee_name":r.trainee_name,"completed_steps":r.completed_steps,"total_steps":r.total_steps,"quiz_score":r.quiz_score,"completed":r.completed,"created_at":r.created_at.isoformat() if r.created_at else None} for r in rows]

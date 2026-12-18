@@ -134,6 +134,12 @@ The Expo mobile app retrieves approved procedures from the backend. AR opens a b
 
 **Current limitation:** AR image tracking anchors instructional overlays to a recognized image; it does not independently verify whether a worker has physically completed an action. AI-generated procedures must be checked against the original source before operational use.
 
+### Training records
+
+Use **Overview → Training records** to find a save by trainee alias, SOP or record number. The dashboard shows the latest 100 saves and distinguishes earlier revisions using the procedure's last update time. The database keeps the recorded score and step counts. It does not keep a snapshot of each instruction or the previous title.
+
+Both apps require all steps and a checked, correct quiz answer for completion. A partial save records progress but does not restore individual checkboxes on another device. The pilot trusts the client's reported quiz score and alias. Use it for practice, not certification.
+
 ## Project Structure
 
 ```text
@@ -257,7 +263,9 @@ GitHub Actions runs these checks, exports the Expo iOS and Android bundles, and 
 | `POST` | `/api/procedures/{id}/review` | Approve or reject a procedure |
 | `GET` | `/api/training/procedures` | Retrieve approved training procedures |
 | `POST` | `/api/training/progress` | Save training progress |
-| `GET` | `/api/training/progress` | Retrieve training progress |
+| `GET` | `/api/training/progress` | Retrieve the latest 100 training saves |
+
+For procedure updates, reviews and progress saves, send the procedure's `updated_at` value unchanged as `expected_updated_at`. A stale revision returns HTTP 409. Refresh and reopen the procedure before trying again. The field is optional for older clients.
 
 See `http://localhost:8000/docs` for request formats and response schemas.
 

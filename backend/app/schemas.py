@@ -1,5 +1,7 @@
-from pydantic import BaseModel, Field
-from typing import Any, Literal
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator
 
 class AskRequest(BaseModel):
     question: str = Field(min_length=3, max_length=1000)
@@ -12,24 +14,33 @@ class ProcedureStep(BaseModel):
     source_ref: str | None = None
     evidence_type: Literal["source_supported", "visual_observation", "expert_confirmed", "approved_sop_reference", "ai_inferred", "verification_required"] = "verification_required"
 
-class ProcedureUpdate(BaseModel):
+class ProcedureRevision(BaseModel):
+    # Older clients do not send a revision. Current clients echo updated_at unchanged.
+    expected_updated_at: datetime | None = None
+
+class ProcedureUpdate(ProcedureRevision):
     title: str
     description: str = ""
     tools: list[str] = []
     warnings: list[str] = []
     steps: list[ProcedureStep] = []
 
-class ReviewRequest(BaseModel):
+class ReviewRequest(ProcedureRevision):
     action: str
     note: str = ""
 
-class ProgressRequest(BaseModel):
+class ProgressRequest(ProcedureRevision):
     procedure_id: int
-    trainee_name: str = "Demo Trainee"
-    completed_steps: int = 0
-    total_steps: int = 0
-    quiz_score: int = 0
+    trainee_name: str = Field(default="Demo Trainee", min_length=1, max_length=120)
+    completed_steps: int = Field(default=0, ge=0)
+    total_steps: int | None = Field(default=None, ge=1)
+    quiz_score: int = Field(default=0, ge=0, le=100)
     completed: bool = False
+
+    @field_validator("trainee_name", mode="before")
+    @classmethod
+    def trim_name(cls, value):
+        return value.strip() if isinstance(value, str) else value
 
 class DiscoveryAnswerRequest(BaseModel):
     answer: str = ""
