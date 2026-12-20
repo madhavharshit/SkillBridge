@@ -18,6 +18,24 @@ from sqlalchemy.orm import Session
 
 class DraftGroundingTests(unittest.TestCase):
     @patch("app.ai.ollama")
+    def test_numbered_document_coverage_and_incomplete_instructions(self, model):
+        item = {"source_ref": "sheet · page 1", "text": "Procedure 1. Inspect the strip. 2. Record the color."}
+        step = {"instruction": "Inspect the strip.", "source_ref": item["source_ref"]}
+        short = dict(title="Inspect the strip", description="Inspect the strip.",
+                     evidence_quality="sufficient", insufficient_evidence=False, reason="",
+                     tools=[], warnings=[], steps=[step])
+        model.return_value = json.dumps(short)
+        result = draft_procedure("sheet", [item], document_source=True)
+        self.assertEqual(model.call_count, 2)
+        self.assertEqual(result["evidence_quality"], "limited")
+        self.assertIn("2 numbered", result["validation_explanation"])
+        model.reset_mock()
+        model.return_value = json.dumps(dict(short, steps=[step, dict(step, instruction="Criteria:")]))
+        with self.assertRaisesRegex(LocalModelError, "unfinished"):
+            draft_procedure("sheet", [item], document_source=True)
+        self.assertEqual(model.call_count, 2)
+
+    @patch("app.ai.ollama")
     def test_transcript_description_repair_keeps_evidence_and_checks_the_result(self, model):
         item = {"text": "Check the printed label.", "source_ref": "clip · 00:03",
                 "timestamp": "00:03", "evidence_type": "source_supported"}
