@@ -18,6 +18,31 @@ from sqlalchemy.orm import Session
 
 class DraftGroundingTests(unittest.TestCase):
     @patch("app.ai.ollama")
+    def test_transcript_description_repair_keeps_evidence_and_checks_the_result(self, model):
+        item = {"text": "Check the printed label.", "source_ref": "clip · 00:03",
+                "timestamp": "00:03", "evidence_type": "source_supported"}
+        response = dict(title="Check the printed label", description="Check the printed label.",
+                        evidence_quality="limited", insufficient_evidence=False, reason="",
+                        tools=[], warnings=[], steps=[dict(instruction=item["text"],
+                            timestamp=item["timestamp"], source_ref=item["source_ref"])])
+        empty = json.dumps(dict(response, description=" "))
+        model.side_effect = [empty, json.dumps(response), '{"supported":true,"reason":""}']
+        result = draft_procedure("clip", [item], transcript_only=True, force_consistency_check=True,
+                                 output_schema=PROCEDURE_RESPONSE_SCHEMA)
+        self.assertEqual(result["description"], response["description"])
+        self.assertEqual(result["steps"][0]["source_ref"], item["source_ref"])
+        self.assertEqual(model.call_count, 3)
+        for call in model.call_args_list[:2]:
+            self.assertIn(item["text"], call.args[0])
+            self.assertEqual(call.kwargs["format_schema"]["properties"]["description"]["minLength"], 1)
+        self.assertIs(model.call_args.kwargs["format_schema"], CONSISTENCY_RESPONSE_SCHEMA)
+        model.reset_mock()
+        model.side_effect = [empty, empty]
+        with self.assertRaisesRegex(LocalModelError, "description"):
+            draft_procedure("clip", [item], transcript_only=True, output_schema=PROCEDURE_RESPONSE_SCHEMA)
+        self.assertEqual(model.call_count, 2)
+
+    @patch("app.ai.ollama")
     def test_written_procedure_retries_a_false_refusal_with_page_evidence(self, ollama):
         excerpt = {"text": "Inspect the label. Read the printed code and compare it with the sample.",
                    "source_ref": "manual.pdf · page 1"}
