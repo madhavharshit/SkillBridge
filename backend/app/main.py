@@ -1,7 +1,7 @@
 from importlib.resources import path
 from pathlib import Path
 from datetime import datetime, timezone
-import json, shutil, re
+import json, shutil, re, uuid
 import logging
 from typing import Literal
 from io import BytesIO
@@ -17,7 +17,13 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from pypdf import PdfReader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from .db import Base, engine, get_db, SessionLocal
+from .db import engine, SessionLocal
+from .access import router, staff, signed_in
+from .tenancy import upgrade
+from .models import ReviewEvent
+from fastapi import Request
+from fastapi.responses import JSONResponse
+from fastapi.exceptions import RequestValidationError
 from .models import (Source, KnowledgeChunk, Procedure, TrainingProgress, VideoAnalysis, VideoFrame,
                      VideoSequence, DiscoveryQuestion, DecisionKnowledge, VideoPipelineRun,
                      VideoCandidate, VideoActionWindow, VideoExpertQuestion, SOPComparison,
@@ -40,7 +46,7 @@ from . import config as app_config
 logger = logging.getLogger(__name__)
 
 # Create tables at launch. The Postgres service must be running first.
-Base.metadata.create_all(bind=engine)
+upgrade(engine)
 # Existing deployments created this provenance column as NOT NULL. A transcript
 # draft is independent of video analysis, so make its run association optional
 # without changing or deleting any existing version records.
@@ -49,14 +55,36 @@ if engine.dialect.name == "postgresql":
         connection.execute(text(
             "ALTER TABLE video_sop_draft_versions ALTER COLUMN run_id DROP NOT NULL"
         ))
-app = FastAPI(title="SkillBridge AR API", version="0.1.0", description="Hackathon MVP: document RAG, video RAG, approved SOPs and training progress.")
-app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+app = FastAPI(title="SkillBridge AR API", version="0.2.0", description="Organization-scoped knowledge, review and training.")
+app.include_router(router)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request, exc):
+    # Never echo raw input (including passwords and invitation codes).
+    return JSONResponse(status_code=422, content={"detail": [
+        {"loc": e["loc"], "msg": e["msg"]} for e in exc.errors()
+    ]})
+
+
+@app.middleware("http")
+async def api_boundary(request: Request, call_next):
+    # Require a non-simple header even for forms/login. Browser cross-origin
+    # writers must pass the explicit CORS allowlist before sending cookies.
+    if request.method not in {"GET", "HEAD", "OPTIONS"} and request.headers.get("X-SkillBridge") not in {"web", "mobile"}:
+        return JSONResponse({"detail": "Send the X-SkillBridge client header."}, status_code=403)
+    response = await call_next(request)
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+app.add_middleware(CORSMiddleware, allow_origins=[o for o in CORS_ORIGINS if o != "*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 splitter = RecursiveCharacterTextSplitter(chunk_size=800, chunk_overlap=120, separators=["\n\n", "\n", ". ", " ", ""])
 
 @app.on_event("startup")
 def load_index():
     with SessionLocal() as db:
-        knowledge_index.rebuild(db)
         # Jobs run in-process; mark interrupted jobs honestly after a restart.
         for job in db.query(VideoAnalysis).filter(VideoAnalysis.status.in_(
                 ["pending", "running", "extracting_frames", "analysing_frames", "aligning_evidence", "indexing"])).all():
@@ -83,12 +111,12 @@ def make_chunks(db, source, entries):
 def health(): return {"status":"ok","service":"SkillBridge AR API"}
 
 @app.post("/api/documents/upload")
-async def upload_document(file: UploadFile=File(...), db: Session=Depends(get_db)):
+async def upload_document(file: UploadFile=File(...), db: Session=Depends(staff)):
     filename = Path(file.filename or "manual.pdf").name
     if not filename.lower().endswith(".pdf"): raise HTTPException(400,"Please upload a PDF manual or SOP.")
     data = await file.read()
     if len(data) > 30*1024*1024: raise HTTPException(413,"MVP upload limit is 30 MB.")
-    path=UPLOAD_DIR / f"{datetime.now().strftime('%Y%m%d%H%M%S%f')}_{filename}"; path.write_bytes(data)
+    path=UPLOAD_DIR / f"{uuid.uuid4().hex}_{filename}"; path.write_bytes(data)
     try: reader=PdfReader(BytesIO(data))
     except Exception as e: path.unlink(missing_ok=True); raise HTTPException(400,f"Unable to read PDF: {e}")
     entries=[]
@@ -107,12 +135,12 @@ async def upload_document(file: UploadFile=File(...), db: Session=Depends(get_db
     return {"source":source_out(source),"chunks_created":count,"message":"Document processed and indexed."}
 
 @app.post("/api/videos/upload")
-async def upload_video(file: UploadFile=File(...), db: Session=Depends(get_db),language: str = Form("auto")):
+async def upload_video(file: UploadFile=File(...), db: Session=Depends(staff),language: str = Form("auto")):
     filename=Path(file.filename or "expert-demo.mp4").name
     if Path(filename).suffix.lower() not in {".mp4",".mov",".m4v",".webm",".mkv",".mp3",".wav",".m4a"}: raise HTTPException(400,"Supported: mp4, mov, m4v, webm, mkv, mp3, wav, m4a.")
     data=await file.read()
     if len(data)>200*1024*1024: raise HTTPException(413,"MVP upload limit is 200 MB.")
-    path=UPLOAD_DIR / f"{datetime.now().strftime('%Y%m%d%H%M%S%f')}_{filename}"; path.write_bytes(data)
+    path=UPLOAD_DIR / f"{uuid.uuid4().hex}_{filename}"; path.write_bytes(data)
     source=Source(source_type="video",filename=filename,file_path=str(path)); db.add(source); db.commit(); db.refresh(source)
     try:
         transcription, info = transcribe_video(str(path), language, filename)
@@ -144,13 +172,13 @@ async def upload_video(file: UploadFile=File(...), db: Session=Depends(get_db),l
             "message":("Audio transcribed and timestamped." if not language_warning else "Audio transcribed and timestamped; transcript review recommended.") if transcript_length else "Video stored; Whisper returned no transcript text. Visual-only analysis remains available."}
 
 @app.get("/api/sources")
-def list_sources(db: Session=Depends(get_db)):
+def list_sources(db: Session=Depends(staff)):
     sources = db.query(Source).order_by(Source.created_at.desc()).all()
     statuses = {job.source_id: job.status for job in db.query(VideoAnalysis).all()}
     return [{**source_out(s), "video_analysis_status": statuses.get(s.id, "not_started") if s.source_type == "video" else None} for s in sources]
 
 @app.post("/api/sources/{source_id}/video-analysis")
-def begin_video_analysis(source_id: int, force: bool = False, db: Session=Depends(get_db)):
+def begin_video_analysis(source_id: int, force: bool = False, db: Session=Depends(staff)):
     source = db.get(Source, source_id)
     if not source or source.source_type != "video": raise HTTPException(404, "Video source not found.")
     job = db.query(VideoAnalysis).filter_by(source_id=source_id).one_or_none()
@@ -168,7 +196,9 @@ def begin_video_analysis(source_id: int, force: bool = False, db: Session=Depend
     return {"source_id": source_id, "status": "running", "progress": job.progress, "message": "Local video analysis started; completed stages will be reused on retry."}
 
 @app.get("/api/sources/{source_id}/video-analysis")
-def get_video_analysis(source_id: int, db: Session=Depends(get_db)):
+def get_video_analysis(source_id: int, db: Session=Depends(staff)):
+    if not db.get(Source, source_id):
+        raise HTTPException(404, "Video source not found.")
     job = db.query(VideoAnalysis).filter_by(source_id=source_id).one_or_none()
     if not job: return {"source_id": source_id, "status": "not_started", "progress": 0, "error": ""}
     run = db.query(VideoPipelineRun).filter_by(source_id=source_id).order_by(VideoPipelineRun.id.desc()).first()
@@ -185,7 +215,7 @@ def get_video_analysis(source_id: int, db: Session=Depends(get_db)):
             "run_error": run.error if run else "", "contact_sheets": contact_sheets}
 
 @app.get("/api/sources/{source_id}/evidence-timeline")
-def evidence_timeline(source_id: int, db: Session=Depends(get_db)):
+def evidence_timeline(source_id: int, db: Session=Depends(staff)):
     source = db.get(Source, source_id)
     if not source or source.source_type != "video": raise HTTPException(404, "Video source not found.")
     chunks = db.query(KnowledgeChunk).filter_by(source_id=source_id).order_by(KnowledgeChunk.start_seconds, KnowledgeChunk.id).all()
@@ -235,7 +265,7 @@ def evidence_timeline(source_id: int, db: Session=Depends(get_db)):
     return sorted(entries, key=lambda item: (item["timestamp_start"], item["timestamp_end"]))
 
 @app.get("/api/sources/{source_id}/frames/{frame_id}")
-def get_video_frame(source_id: int, frame_id: int, db: Session=Depends(get_db)):
+def get_video_frame(source_id: int, frame_id: int, db: Session=Depends(staff)):
     frame = db.query(VideoFrame).filter_by(id=frame_id, source_id=source_id).one_or_none()
     if not frame: raise HTTPException(404, "Frame not found.")
     path = Path(frame.frame_path).resolve()
@@ -243,7 +273,7 @@ def get_video_frame(source_id: int, frame_id: int, db: Session=Depends(get_db)):
     return FileResponse(path, media_type="image/jpeg")
 
 @app.get("/api/sources/{source_id}/video-analysis/{run_id}/contact-sheets/{sheet_number}")
-def get_contact_sheet(source_id: int, run_id: int, sheet_number: int, db: Session=Depends(get_db)):
+def get_contact_sheet(source_id: int, run_id: int, sheet_number: int, db: Session=Depends(staff)):
     run = db.query(VideoPipelineRun).filter_by(id=run_id, source_id=source_id).one_or_none()
     if not run or sheet_number < 1: raise HTTPException(404, "Contact sheet not found.")
     path = (STORAGE_DIR / "frames" / str(source_id) / "runs" / str(run_id) / "contact-sheets" / f"sheet-{sheet_number:02d}.jpg").resolve()
@@ -252,7 +282,7 @@ def get_contact_sheet(source_id: int, run_id: int, sheet_number: int, db: Sessio
     return FileResponse(path, media_type="image/jpeg")
 
 @app.get("/api/sources/{source_id}/knowledge-discovery")
-def knowledge_discovery(source_id: int, db: Session=Depends(get_db)):
+def knowledge_discovery(source_id: int, db: Session=Depends(staff)):
     questions = db.query(DiscoveryQuestion).filter_by(source_id=source_id).order_by(DiscoveryQuestion.timestamp_seconds, DiscoveryQuestion.id).all()
     knowledge = db.query(DecisionKnowledge).filter_by(source_id=source_id).order_by(DecisionKnowledge.timestamp_seconds).all()
     run = db.query(VideoPipelineRun).filter_by(source_id=source_id).order_by(VideoPipelineRun.id.desc()).first()
@@ -295,7 +325,7 @@ def knowledge_discovery(source_id: int, db: Session=Depends(get_db)):
 
 
 @app.get("/api/sources/{source_id}/video-sop-drafts")
-def video_sop_drafts(source_id: int, db: Session=Depends(get_db)):
+def video_sop_drafts(source_id: int, db: Session=Depends(staff)):
     """Return source-level draft versions without loading interview/question records."""
     source = db.get(Source, source_id)
     if not source or source.source_type != "video":
@@ -453,7 +483,7 @@ def _create_video_sop_draft(source: Source, language: str, db: Session):
 
 
 @app.post("/api/sources/{source_id}/video-expert-questions")
-def generate_video_expert_questions(source_id: int, db: Session=Depends(get_db)):
+def generate_video_expert_questions(source_id: int, db: Session=Depends(staff)):
     source = db.get(Source, source_id)
     if not source or source.source_type != "video": raise HTTPException(404, "Video source not found.")
     run = db.query(VideoPipelineRun).filter_by(source_id=source_id).order_by(VideoPipelineRun.id.desc()).first()
@@ -525,7 +555,7 @@ def generate_video_expert_questions(source_id: int, db: Session=Depends(get_db))
 
 
 @app.put("/api/video-expert-questions/{question_id}")
-def save_video_expert_answer(question_id: int, body: VideoExpertAnswerRequest, db: Session=Depends(get_db)):
+def save_video_expert_answer(question_id: int, body: VideoExpertAnswerRequest, db: Session=Depends(staff)):
     question = db.get(VideoExpertQuestion, question_id)
     if not question: raise HTTPException(404, "Video expert question not found.")
     if body.status == "answered" and not body.answer.strip():
@@ -540,14 +570,14 @@ def save_video_expert_answer(question_id: int, body: VideoExpertAnswerRequest, d
 
 
 @app.post("/api/video-expert-questions/{question_id}/proposal")
-def create_sop_proposal(question_id: int, db: Session=Depends(get_db)):
+def create_sop_proposal(question_id: int, db: Session=Depends(staff)):
     question = db.get(VideoExpertQuestion, question_id)
     if not question: raise HTTPException(404, "Video expert question not found.")
     raise HTTPException(410, "Expert answers are stored as timestamp-linked source knowledge. Generate one full SOP draft from the video source instead.")
 
 
 @app.post("/api/sop-improvement-proposals/{proposal_id}/submit")
-def submit_sop_proposal(proposal_id: int, db: Session=Depends(get_db)):
+def submit_sop_proposal(proposal_id: int, db: Session=Depends(staff)):
     proposal = db.get(SOPImprovementProposal, proposal_id)
     if not proposal: raise HTTPException(404, "SOP proposal not found.")
     if proposal.procedure_id:
@@ -575,7 +605,7 @@ def submit_sop_proposal(proposal_id: int, db: Session=Depends(get_db)):
     return {"proposal_id": proposal.id, "status": proposal.status, "procedure": procedure_out(procedure)}
 
 @app.post("/api/sources/{source_id}/knowledge-discovery/questions")
-def generate_discovery_questions(source_id: int, db: Session=Depends(get_db)):
+def generate_discovery_questions(source_id: int, db: Session=Depends(staff)):
     source = db.get(Source, source_id)
     if not source or source.source_type != "video": raise HTTPException(404, "Video source not found.")
     existing = db.query(DiscoveryQuestion).filter_by(source_id=source_id).count()
@@ -612,7 +642,7 @@ def generate_discovery_questions(source_id: int, db: Session=Depends(get_db)):
     return knowledge_discovery(source_id, db)
 
 @app.put("/api/knowledge-discovery/questions/{question_id}")
-def save_discovery_answer(question_id: int, body: DiscoveryAnswerRequest, db: Session=Depends(get_db)):
+def save_discovery_answer(question_id: int, body: DiscoveryAnswerRequest, db: Session=Depends(staff)):
     question = db.get(DiscoveryQuestion, question_id)
     if not question: raise HTTPException(404, "Expert question not found.")
     question.answer, question.answer_status, question.correction = body.answer, body.status, body.correction
@@ -620,7 +650,7 @@ def save_discovery_answer(question_id: int, body: DiscoveryAnswerRequest, db: Se
     return {"id": question.id, "status": question.answer_status, "answer": question.answer, "correction": question.correction}
 
 @app.post("/api/sources/{source_id}/knowledge-discovery/synthesize")
-def synthesize_decision_knowledge(source_id: int, body: DecisionKnowledgeRequest, db: Session=Depends(get_db)):
+def synthesize_decision_knowledge(source_id: int, body: DecisionKnowledgeRequest, db: Session=Depends(staff)):
     questions = db.query(DiscoveryQuestion).filter(DiscoveryQuestion.source_id == source_id, DiscoveryQuestion.id.in_(body.question_ids), DiscoveryQuestion.answer_status == "answered").all()
     if not questions: raise HTTPException(422, "Save at least one answered expert question before synthesis.")
     answers = {q.dimension: q.answer for q in questions if q.answer.strip()}
@@ -639,7 +669,7 @@ def synthesize_decision_knowledge(source_id: int, body: DecisionKnowledgeRequest
             "verification_status": item.verification_status, "provenance": json.loads(item.provenance_json)}
 
 @app.put("/api/decision-knowledge/{knowledge_id}")
-def update_decision_knowledge(knowledge_id: int, body: DecisionKnowledgeUpdate, db: Session=Depends(get_db)):
+def update_decision_knowledge(knowledge_id: int, body: DecisionKnowledgeUpdate, db: Session=Depends(staff)):
     item = db.get(DecisionKnowledge, knowledge_id)
     if not item: raise HTTPException(404, "Decision knowledge record not found.")
     for field in ("context", "observed_cue", "interpretation", "decision", "action", "outcome", "exceptions", "limits"):
@@ -650,7 +680,7 @@ def update_decision_knowledge(knowledge_id: int, body: DecisionKnowledgeUpdate, 
             "provenance": json.loads(item.provenance_json)}
 
 @app.post("/api/ask")
-def ask(body: AskRequest, db: Session=Depends(get_db)):
+def ask(body: AskRequest, db: Session=Depends(staff)):
     found=knowledge_index.search(db,body.question,top_k=5,source_type=body.source_type)
     sources=[]
     from .models import Source as SourceModel
@@ -676,7 +706,7 @@ def ask(body: AskRequest, db: Session=Depends(get_db)):
 def create_draft(
     source_id: int,
     language: Literal["en", "ja"] = "en",
-    db: Session = Depends(get_db),
+    db: Session = Depends(staff),
 ):
     source=db.get(Source,source_id)
     if not source: raise HTTPException(404,"Source not found.")
@@ -704,13 +734,13 @@ def create_draft(
     return procedure_out(p)
 
 @app.get("/api/procedures")
-def list_procedures(status:str|None=None, db: Session=Depends(get_db)):
+def list_procedures(status:str|None=None, db: Session=Depends(staff)):
     q=db.query(Procedure)
     if status: q=q.filter(Procedure.status==status)
     return [procedure_out(p) for p in q.order_by(Procedure.updated_at.desc()).all()]
 
 @app.get("/api/procedures/{procedure_id}")
-def get_procedure(procedure_id:int, db: Session=Depends(get_db)):
+def get_procedure(procedure_id:int, db: Session=Depends(staff)):
     p=db.get(Procedure,procedure_id)
     if not p: raise HTTPException(404,"Procedure not found.")
     return procedure_out(p)
@@ -741,7 +771,7 @@ def _training_step_count(procedure):
 
 
 @app.put("/api/procedures/{procedure_id}")
-def update_procedure(procedure_id:int, body:ProcedureUpdate, db: Session=Depends(get_db)):
+def update_procedure(procedure_id:int, body:ProcedureUpdate, db: Session=Depends(staff)):
     p = _current_procedure(db, procedure_id, body.expected_updated_at)
     if p.status=="approved":
         p.status="draft" # changing an approved SOP forces a new review
@@ -750,11 +780,19 @@ def update_procedure(procedure_id:int, body:ProcedureUpdate, db: Session=Depends
     p.title=body.title; p.description=body.description; p.tools_json=json.dumps(body.tools); p.warnings_json=json.dumps(body.warnings); p.steps_json=json.dumps([s.model_dump() for s in body.steps]); p.updated_at=datetime.now(timezone.utc)
     for proposal in db.query(SOPImprovementProposal).filter_by(procedure_id=p.id).all():
         proposal.status = "draft"
+    record_review(db, p, "edit")
     db.commit(); db.refresh(p)
     return procedure_out(p)
 
+
+def record_review(db, procedure, action):
+    if "member" in db.info:
+        db.add(ReviewEvent(member_id=db.info["member"].id, procedure_id=procedure.id,
+                           action=action, snapshot=json.dumps(procedure_out(procedure))))
+
+
 @app.post("/api/procedures/{procedure_id}/review")
-def review_procedure(procedure_id:int, body:ReviewRequest, db: Session=Depends(get_db)):
+def review_procedure(procedure_id:int, body:ReviewRequest, db: Session=Depends(staff)):
     p = _current_procedure(db, procedure_id, body.expected_updated_at)
     action=body.action.lower().strip()
     if action not in {"approve","reject"}: raise HTTPException(400,"action must be approve or reject")
@@ -766,15 +804,29 @@ def review_procedure(procedure_id:int, body:ReviewRequest, db: Session=Depends(g
         proposal.reviewer_note = body.note if action == "reject" else ""
     for draft_version in db.query(VideoSOPDraftVersion).filter_by(procedure_id=p.id).all():
         draft_version.review_status = "approved" if action == "approve" else "rejected"
+    record_review(db, p, action)
     db.commit(); db.refresh(p)
     return procedure_out(p)
 
 @app.get("/api/training/procedures")
-def published_procedures(db: Session=Depends(get_db)):
-    return [procedure_out(p) for p in db.query(Procedure).filter(Procedure.status=="approved").order_by(Procedure.updated_at.desc()).all()]
+def published_procedures(db: Session=Depends(signed_in)):
+    procedures = db.query(Procedure).filter_by(status="approved").order_by(Procedure.updated_at.desc()).all()
+    # Return only this learner's latest save, independently of the history limit.
+    from sqlalchemy import func
+    latest = db.query(func.max(TrainingProgress.id)).filter(
+        TrainingProgress.member_id == db.info["member"].id).group_by(TrainingProgress.procedure_id)
+    saves = {r.procedure_id: r for r in db.query(TrainingProgress).filter(TrainingProgress.id.in_(latest))}
+    results = []
+    for procedure in procedures:
+        row = saves.get(procedure.id)
+        checkpoint = json.loads(row.checkpoint) if row and row.checkpoint and not row.completed else None
+        if checkpoint and checkpoint["revision"] != procedure.updated_at.isoformat():
+            checkpoint = None
+        results.append({**procedure_out(procedure), "checkpoint": checkpoint})
+    return results
 
 @app.post("/api/training/progress")
-def save_progress(body: ProgressRequest, db: Session = Depends(get_db)):
+def save_progress(body: ProgressRequest, db: Session = Depends(signed_in)):
     procedure = _current_procedure(db, body.procedure_id, body.expected_updated_at, training=True)
     total = _training_step_count(procedure)
     if body.total_steps is not None and body.total_steps != total:
@@ -783,8 +835,19 @@ def save_progress(body: ProgressRequest, db: Session = Depends(get_db)):
         raise HTTPException(422, "Reviewed steps cannot exceed the approved step count.")
     if body.completed and (body.completed_steps != total or body.quiz_score != 100):
         raise HTTPException(422, "Review every step and pass the knowledge check to finish training.")
+    member = db.info["member"]
+    checkpoint = None
+    if body.reviewed_indices is not None:
+        indices = set(body.reviewed_indices)
+        if (len(indices) != len(body.reviewed_indices) or len(indices) != body.completed_steps
+                or any(i < 0 or i >= total for i in indices) or not 0 <= body.step_index < total):
+            raise HTTPException(422, "Invalid training checkpoint.")
+        if body.quiz_score != (100 if body.answer == "escalate" else 0):
+            raise HTTPException(422, "The knowledge check does not match the submitted answer.")
+        checkpoint = json.dumps(dict(revision=procedure.updated_at.isoformat(), reviewed=sorted(indices),
+                                     step=body.step_index, answer=body.answer))
     row = TrainingProgress(
-        procedure_id=procedure.id, trainee_name=body.trainee_name,
+        procedure_id=procedure.id, member_id=member.id, trainee_name=member.username, checkpoint=checkpoint,
         completed_steps=body.completed_steps, total_steps=total,
         quiz_score=body.quiz_score, completed=body.completed,
     )
@@ -794,6 +857,10 @@ def save_progress(body: ProgressRequest, db: Session = Depends(get_db)):
     return {"id":row.id,"procedure_id":row.procedure_id,"trainee_name":row.trainee_name,"completed_steps":row.completed_steps,"total_steps":row.total_steps,"quiz_score":row.quiz_score,"completed":row.completed}
 
 @app.get("/api/training/progress")
-def get_progress(db:Session=Depends(get_db)):
-    rows = db.query(TrainingProgress).order_by(TrainingProgress.created_at.desc(), TrainingProgress.id.desc()).limit(100).all()
+def get_progress(db:Session=Depends(signed_in), mine: bool = False):
+    member = db.info["member"]
+    query = db.query(TrainingProgress)
+    if mine or member.role == "trainee":
+        query = query.filter_by(member_id=member.id)
+    rows = query.order_by(TrainingProgress.created_at.desc(), TrainingProgress.id.desc()).limit(100).all()
     return [{"id":r.id,"procedure_id":r.procedure_id,"trainee_name":r.trainee_name,"completed_steps":r.completed_steps,"total_steps":r.total_steps,"quiz_score":r.quiz_score,"completed":r.completed,"created_at":r.created_at.isoformat() if r.created_at else None} for r in rows]

@@ -1,0 +1,25 @@
+.entry {display:grid;place-items:center;min-height:100dvh;padding:18px;background:linear-gradient(120deg,#142234 38%,#1b434b)}
+.entry section {width:min(100%,420px);padding:clamp(22px,5vw,40px);border-radius:12px;background:white}
+.entry .access-row:first-child {justify-content:start;margin-bottom:30px}
+.entry h1 {font-size:24px;letter-spacing:-.6px}
+.entry form {display:grid;gap:16px;margin:24px 0 18px}
+.access {font-size:14px;line-height:1.5;overflow-wrap:anywhere}
+.access p,.access small {color:#53667a;margin-top:6px}
+.access p[role=alert] {color:#952e28;background:#fff1ef;padding:12px;border-radius:6px}
+.access label {display:grid;gap:5px;font-size:13px;font-weight:600;flex:1;min-width:min(172px,100%)}
+.access input,.access select {border:1px solid #c9d4df;border-radius:6px;background:white;padding:0 11px;height:42px;width:100%;min-width:0;color:#142234;font-size:16px;font-weight:400}
+.access select {width:auto;font-size:14px}
+.access button.button {min-height:42px}
+.access-row {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.account {border:none;min-width:0;margin:0;padding:0;display:grid;gap:14px;max-width:850px;grid-template-columns:minmax(0,1fr)}
+.account section {border:1px solid var(--line,#e6eaf0);padding:clamp(14px,3vw,24px);border-radius:9px;background:white}
+.account h2 {font-size:17px}
+.account form {align-items:end;margin-top:12px}
+.team-line,.account details {padding-top:14px;margin-top:14px;border-top:1px solid #e6eaf0}
+.team-line strong {margin-right:auto}
+.account summary {cursor:pointer}
+.account pre {white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;padding:12px;background:#f5f7f9}
+.ticket {background:#eff8f6;padding:14px;margin-top:16px}
+.ticket code {display:block;font-size:16px;margin:8px 0;user-select:all}
+.ticket button {margin-left:12px}
+@media(max-width:620px){.sidebar .side-nav{grid-template-columns:none;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr)}}

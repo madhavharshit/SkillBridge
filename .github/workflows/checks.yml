@@ -79,7 +79,7 @@ jobs:
         run: |
           curl --fail --silent --show-error http://localhost:8080/ | grep -i 'SkillBridge'
           curl --fail --silent --show-error http://localhost:8080/api/health | python -c 'import json, sys; assert json.load(sys.stdin)["status"] == "ok"'
-          curl --fail --silent --show-error http://localhost:8080/api/sources | python -c 'import json, sys; assert json.load(sys.stdin) == []'
+          python .github/scripts/access_smoke.py
           curl --fail --silent --show-error http://localhost:8080/demo-work-instruction.pdf | python -c 'import sys; assert sys.stdin.buffer.read().startswith(b"%PDF-")'
       - if: failure()
         run: docker compose -f compose.selfhost.yml logs --no-color

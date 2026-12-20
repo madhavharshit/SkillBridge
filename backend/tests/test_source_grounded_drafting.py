@@ -33,6 +33,11 @@ class DraftGroundingTests(unittest.TestCase):
         self.assertEqual(result["steps"][0]["source_ref"], excerpt["source_ref"])
         self.assertEqual(ollama.call_count, 2)
         self.assertIn(excerpt["text"], ollama.call_args.args[0])
+        for call in ollama.call_args_list:
+            schema = call.kwargs["format_schema"]
+            self.assertIn("description", schema["required"])
+            self.assertEqual(schema["properties"]["description"]["minLength"], 1)
+            self.assertIn("source_ref", schema["properties"]["steps"]["items"]["required"])
 
     def setUp(self):
         self.excerpts = [{

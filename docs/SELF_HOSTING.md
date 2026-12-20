@@ -40,3 +40,23 @@ SKILLBRIDGE_PORT=8088 docker compose -p skillbridge-restore -f compose.selfhost.
 ```
 
 Open http://localhost:8088 and verify the source library and any approved procedures. Model caches regenerate on demand, and the restored Ollama service needs its own model pulls.
+
+## Upgrading an existing pilot
+
+Back up the database and uploaded files first. Start the upgraded stack locally. Startup adds account tables and nullable ownership links. No public registration inherits old records. Existing sources and SOPs stay hidden until the host operator assigns them. This import assumes a single trusted pre-account library.
+
+1. Create the intended organization on the dashboard and verify its key and administrator. Keep the service private during setup.
+2. Preview the counts using the actual key in place of `my-team`. The preview rolls back assignments.
+3. Only after confirming the destination, apply the assignment once and restart the API to refresh retrieval indexes.
+
+```bash
+docker compose -f compose.selfhost.yml exec api python -m app.claim_legacy my-team
+docker compose -f compose.selfhost.yml exec api python -m app.claim_legacy my-team --apply
+docker compose -f compose.selfhost.yml restart api
+```
+
+The command assigns **all unowned** sources and procedures. Related evidence and saves follow those records. Old training aliases remain historical labels. They never become login identities or personal checkpoints. Do not use the bulk import for mixed-owner libraries.
+
+## Access settings
+
+After initial setup set `ALLOW_ORG_SIGNUP=0` in the Compose environment and recreate the API to allow only invitations. Use `COOKIE_SECURE=1` behind HTTPS. Restrict `CORS_ORIGINS` to trusted dashboard origins for separate development servers. Do not expose the development server or database directly to the internet. The pilot uses single-process login throttling and local sessions. Plan TLS, proxy limits, access recovery and protected backups before using real data. AR links include instruction text in the URL, so keep that service and its logs private too.

@@ -1,0 +1,184 @@
+"""HTTP integration tests. Configure a disposable database before importing app modules."""
+import os
+import secrets
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+from fastapi.testclient import TestClient
+
+_TEMP = tempfile.TemporaryDirectory(prefix="skillbridge-accounts-")
+os.environ["DATABASE_URL"] = f"sqlite:///{_TEMP.name}/test.db"
+os.environ["STORAGE_DIR"] = f"{_TEMP.name}/storage"
+
+from app.access import _attempts
+from app.claim_legacy import claim
+from app.db import SessionLocal, engine
+from app.knowledge import knowledge_index
+from app.main import app
+from app.models import Invite, LoginSession, Source, Procedure
+from app.tenancy import upgrade
+
+
+class OrganizationTests(unittest.TestCase):
+    def client(self):
+        client = TestClient(app, headers={"X-SkillBridge": "web"})
+        self.addCleanup(client.close)
+        return client
+
+    def setUp(self):
+        self.assertTrue(engine.url.database.endswith("/test.db") and engine.dialect.name == "sqlite")
+        _attempts.clear()
+        knowledge_index.snapshots.clear()
+        self.admin = self.client()
+        self.slug = secrets.token_hex(8)
+        self.credentials = dict(organization=self.slug, username="owner", password=secrets.token_urlsafe())
+        self.created = self.admin.post("/api/auth/register", json=dict(name="Team", **self.credentials))
+        self.assertEqual(self.created.status_code, 200)
+
+    def invite(self, name, role="trainee"):
+        code = self.admin.post("/api/organization/invites", json=dict(username=name, role=role)).json()["code"]
+        return dict(self.credentials, username=name, invite=code)
+
+    def join(self, name, role="trainee"):
+        client = self.client()
+        data = self.invite(name, role)
+        response = client.post("/api/auth/register", json=dict(data, role="admin"))
+        self.assertEqual(response.json()["role"], role)
+        self.assertEqual(client.post("/api/auth/register", json=data).status_code, 400)
+        return client, response.json()["id"]
+
+    def test_sessions_and_passwords(self):
+        guest = self.client()
+        self.assertIn("HttpOnly", self.created.headers["set-cookie"])
+        self.assertNotIn("token", self.created.json())
+        for path in ("procedures", "sources", "training/progress", "training/procedures", "reviews", "organization"):
+            self.assertEqual(guest.get("/api/" + path).status_code, 401)
+        self.assertEqual(self.admin.get("/api/auth/me", headers={"X-Member": "-1"}).status_code, 401)
+        bad = guest.post("/api/auth/login", json=dict(self.credentials, password="private"))
+        self.assertEqual(bad.status_code, 422)
+        self.assertNotIn("private", bad.text)
+        self.assertEqual(guest.post("/api/auth/login", json=dict(self.credentials, password=secrets.token_urlsafe())).status_code, 401)
+        self.assertEqual(guest.post("/api/auth/login", json=self.credentials, headers={"X-SkillBridge": ""}).status_code, 403)
+        mobile = guest.post("/api/auth/login", json=self.credentials, headers={"X-SkillBridge": "mobile"})
+        self.assertNotIn("set-cookie", mobile.headers)
+        guest.headers["Authorization"] = "Bearer " + mobile.json()["token"]
+        self.assertEqual(guest.get("/api/auth/me").json(), self.created.json())
+        password = secrets.token_urlsafe()
+        self.assertEqual(self.admin.post("/api/auth/password", json=dict(
+            current=self.credentials["password"], password=password)).status_code, 200)
+        self.assertEqual(guest.get("/api/auth/me").status_code, 401)
+        self.assertEqual(self.admin.post("/api/auth/login", json=self.credentials).status_code, 401)
+        credentials = dict(self.credentials, password=password)
+        self.assertEqual(self.admin.post("/api/auth/login", json=credentials).status_code, 200)
+        self.assertEqual(self.admin.post("/api/auth/logout").status_code, 200)
+        self.assertEqual(self.admin.get("/api/auth/me").status_code, 401)
+        self.admin.post("/api/auth/login", json=credentials)
+        with SessionLocal() as db:
+            db.query(LoginSession).filter_by(member_id=self.created.json()["id"]).update({"expires": 0})
+            db.commit()
+        self.assertEqual(self.admin.get("/api/auth/me").status_code, 401)
+
+    def test_team_invites_and_revocation(self):
+        team = "/api/organization"
+        guest = self.client()
+        self.assertEqual(self.admin.patch(team, json={"name": "Plant"}).json()["name"], "Plant")
+        data = self.invite("operator")
+        self.assertEqual(guest.post("/api/auth/register", json=dict(data, username="other")).status_code, 400)
+        invite_id = self.admin.get(team).json()["invites"][0]["id"]
+        self.admin.delete(f"{team}/invites/{invite_id}")
+        self.assertEqual(guest.post("/api/auth/register", json=data).status_code, 400)
+        data = self.invite("operator")
+        with SessionLocal() as db:
+            db.query(Invite).filter_by(username="operator").update({"expires": 0})
+            db.commit()
+        self.assertEqual(guest.post("/api/auth/register", json=data).status_code, 400)
+        with patch.dict(os.environ, ALLOW_ORG_SIGNUP="0"):
+            self.assertEqual(guest.post("/api/auth/register", json=self.credentials).status_code, 403)
+            operator, uid = self.join("operator")
+        self.assertEqual(operator.get(team).status_code, 403)
+        self.assertEqual(operator.get("/api/sources").status_code, 403)
+        self.assertEqual(operator.post("/api/procedures/1/review", json={"action": "approve"}).status_code, 403)
+        path = team + "/members/"
+        update = dict(active=True, role="expert")
+        self.assertEqual(self.admin.patch(path + str(self.created.json()["id"]), json=update).status_code, 409)
+        self.assertEqual(self.admin.patch(path + str(uid), json=update).status_code, 200)
+        self.assertEqual(operator.get("/api/auth/me").status_code, 401)
+        login = dict(self.credentials, username="operator")
+        self.assertEqual(operator.post("/api/auth/login", json=login).json()["role"], "expert")
+        self.assertEqual(operator.get("/api/sources").status_code, 200)
+        self.assertEqual(operator.get(team).status_code, 403)
+        self.admin.patch(path + str(uid), json=dict(update, active=False))
+        self.assertEqual(operator.get("/api/sources").status_code, 401)
+        self.assertEqual(operator.post("/api/auth/login", json=login).status_code, 401)
+
+    def test_pdf_review_resume_and_isolation(self):
+        other = self.client()
+        other.post("/api/auth/register", json=dict(self.credentials, organization=secrets.token_hex(8), name="Other"))
+        expert, uid = self.join("reviewer", "expert")
+        learner, _ = self.join("learner")
+        pdf = Path(__file__).resolve().parents[2] / "docs/demo/demo-work-instruction.pdf"
+        with patch("app.knowledge.get_embedder") as embed, patch("app.main.grounded_answer") as answer:
+            embed.return_value.encode.side_effect = lambda texts, **kw: np.ones((len(texts), 3), dtype="float32")
+            answer.side_effect = lambda question, chunks, sources, **kw: sources
+            ids = [c.post("/api/documents/upload", files={"file": ("demo.pdf", pdf.read_bytes())}).json()["source"]["id"]
+                   for c in (expert, other)]
+            for client, sid in zip((self.admin, other), ids):
+                for kind in (None, "document"):
+                    refs = client.post("/api/ask", json=dict(question="What is checked?", source_type=kind)).json()
+                    self.assertEqual({ref["source_id"] for ref in refs}, {sid})
+        path = f"/api/procedures/draft/{ids[0]}"
+        self.assertEqual(other.post(path).status_code, 404)
+        self.assertEqual(other.get(f"/api/sources/{ids[0]}/evidence-timeline").status_code, 404)
+        self.assertEqual(other.patch(f"/api/organization/members/{uid}", json=dict(active=False, role="admin")).status_code, 404)
+        with patch("app.main.draft_procedure", return_value=dict(title="Check", steps=[dict(instruction="Inspect the card.")])):
+            draft = expert.post(path).json()
+        pid = draft["id"]
+        path = f"/api/procedures/{pid}"
+        library = "/api/training/procedures"
+        saves = "/api/training/progress"
+        self.assertEqual(learner.get(library).json(), [])
+        self.assertEqual(other.get(path).status_code, 404)
+        self.assertEqual(other.post(path + "/review", json={"action": "approve"}).status_code, 404)
+        reviewed = expert.post(path + "/review", json={"action": "approve"}).json()
+        self.assertEqual(reviewed["status"], "approved")
+        self.assertEqual(other.get(library).json(), [])
+        self.assertEqual(other.get("/api/reviews").json(), [])
+        event = self.admin.get("/api/reviews").json()[0]
+        self.assertEqual((event["reviewer"], event["action"], event["procedure"]["title"]), ("reviewer", "approve", "Check"))
+        data = dict(procedure_id=pid, trainee_name="owner", completed_steps=1, reviewed_indices=[0],
+                    expected_updated_at=reviewed["updated_at"])
+        self.assertEqual(other.post(saves, json=data).status_code, 404)
+        self.assertEqual(learner.post(saves, json=dict(data, reviewed_indices=[1])).status_code, 422)
+        self.assertEqual(learner.post(saves, json=dict(data, quiz_score=100)).status_code, 422)
+        self.assertEqual(learner.post(saves, json=data).json()["trainee_name"], "learner")
+        self.assertEqual(learner.get(library).json()[0]["checkpoint"]["reviewed"], [0])
+        self.assertIsNone(expert.get(library).json()[0]["checkpoint"])
+        self.assertEqual(other.get(saves).json(), [])
+        self.assertEqual(expert.get(saves + "?mine=true").json(), [])
+        expert.post(saves, json=data)
+        self.assertEqual(len(self.admin.get(saves).json()), 2)
+        self.assertEqual(len(learner.get(saves + "?mine=false").json()), 1)
+        expert.put(path, json=dict(title="Revised", steps=reviewed["steps"]))
+        expert.post(path + "/review", json={"action": "approve"})
+        self.assertIsNone(learner.get(library).json()[0]["checkpoint"])
+        self.assertEqual(self.admin.get("/api/reviews").json()[-1]["procedure"]["title"], "Check")
+
+    def test_legacy_records_stay_private_until_operator_assignment(self):
+        upgrade(engine)
+        with SessionLocal() as db:
+            source = Source(filename="private.mp4", source_type="video", file_path="unused")
+            proc = Procedure(title="Private")
+            db.add_all([source, proc])
+            db.commit()
+            revision = proc.updated_at
+            claim(db, self.slug)
+            db.rollback()
+            self.assertEqual(self.admin.get("/api/sources").json(), [])
+            self.assertEqual(self.admin.get("/api/procedures").json(), [])
+            claim(db, self.slug)
+            db.commit()
+            self.assertEqual(proc.updated_at, revision)
+            self.assertIn(source.id, [s["id"] for s in self.admin.get("/api/sources").json()])

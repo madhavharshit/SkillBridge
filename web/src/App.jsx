@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import TrainingHistory from './TrainingHistory.jsx';
-import { correctAnswer, progressPayload } from './training.js';
+import { answers, correctAnswer, progressPayload } from './training.js';
 import {
   Activity, ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, BrainCircuit,
   Check, CheckCircle2, ChevronDown, CircleHelp, ClipboardCheck, Clock3,
@@ -8,7 +8,9 @@ import {
   ShieldCheck, Smartphone, Upload, Video, X, XCircle, Wrench
 } from 'lucide-react';
 
-const API = import.meta.env.VITE_API_URL ?? 'http://localhost:8000';
+import { API, request } from './client.js';
+import { Access, Account } from './Access.jsx';
+import { UserRound } from 'lucide-react';
 const AR_URL = import.meta.env.VITE_AR_URL || 'http://localhost:8080/ar/';
 const NAV = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
@@ -17,8 +19,10 @@ const NAV = [
   { id: 'review', label: 'SOP review', icon: ClipboardCheck },
   { id: 'discovery', label: 'Video analysis', icon: Video },
   { id: 'training', label: 'Training library', icon: BookOpen },
+  { id: 'account', label: 'Account', icon: UserRound },
 ];
 const PAGE = {
+  account: ['Account & organization', 'ACCESS'],
   overview: ['Operations overview', 'KNOWLEDGE CONTINUITY'],
   knowledge: ['Knowledge sources', 'CAPTURE & INDEX'],
   ask: ['Knowledge assistant', 'RETRIEVE & VERIFY'],
@@ -28,21 +32,6 @@ const PAGE = {
   trainingdetail: ['Guided training', 'LEARN & PRACTICE'],
 };
 
-async function request(path, options = {}) {
-  const response = await fetch(`${API}${path}`, options);
-  const text = await response.text();
-  let body;
-  try { body = text ? JSON.parse(text) : {}; } catch { body = { detail: text }; }
-  if (!response.ok) {
-    const detail = Array.isArray(body.detail)
-      ? body.detail.map(({ loc, msg }) => [loc?.at(-1), msg].filter(Boolean).join(' · ')).join(' ')
-      : body.detail;
-    const error = new Error(detail || `Request failed (${response.status})`);
-    error.status = response.status;
-    throw error;
-  }
-  return body;
-}
 const splitLines = (value) => value.split('\n').map((item) => item.trim()).filter(Boolean);
 const displayValue = (value) => {
   if (typeof value === 'string' || typeof value === 'number') return String(value);
@@ -58,7 +47,14 @@ const procedureEditor = (procedure) => ({
 const clock = (seconds) => `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
 
 export default function App() {
-  const [tab, setTab] = useState('overview');
+  return <Access Workspace={Workspace}/>;
+}
+
+function Workspace({ user, onUser }) {
+  const learner = user.role === 'trainee';
+  const home = learner ? 'training' : 'overview';
+  const [tab, setTab] = useState(home);
+  const [approved, setApproved] = useState([]);
   const [sources, setSources] = useState([]);
   const [procedures, setProcedures] = useState([]);
   const [progress, setProgress] = useState([]);
@@ -80,10 +76,12 @@ export default function App() {
   const refresh = async () => {
     setLoading(true);
     try {
-      const [sourceRows, procedureRows, progressRows] = await Promise.all([
-        request('/api/sources'), request('/api/procedures'), request('/api/training/progress'),
+      const [sourceRows, procedureRows, progressRows, library] = await Promise.all([
+        learner ? [] : request('/api/sources'), learner ? [] : request('/api/procedures'),
+        request('/api/training/progress'), request('/api/training/procedures'),
       ]);
       setSources(sourceRows);
+      setApproved(library);
       setProcedures(procedureRows);
       setProgress(progressRows);
       setError('');
@@ -167,7 +165,6 @@ export default function App() {
     setNotice(`Record #${saved.id} saved for ${saved.trainee_name}. ${saved.completed_steps}/${saved.total_steps} steps · Quiz ${saved.quiz_score}% · ${saved.completed ? 'Completed' : 'In progress'}`);
   });
 
-  const approved = procedures.filter((procedure) => procedure.status === 'approved');
   const currentTraining = approved.find((item) => item.id === selected?.id && item.updated_at === selected.updated_at);
   const drafts = procedures.filter((procedure) => procedure.status === 'draft');
   const filteredProcedures = useMemo(() => procedures.filter((procedure) => {
@@ -179,13 +176,13 @@ export default function App() {
 
   return <div className="app-shell">
     <aside className="sidebar">
-      <a className="brand" href="#overview" onClick={(event) => { event.preventDefault(); setTab('overview'); }} aria-label="SkillBridge AR home">
+      <a className="brand" href="#overview" onClick={(event) => { event.preventDefault(); setTab(home); }} aria-label="SkillBridge AR home">
         <span className="brand-mark"><span/><span/><span/></span>
         <span className="brand-copy"><strong>SkillBridge</strong><small>INDUSTRIAL KNOWLEDGE</small></span>
       </a>
       <div className="side-caption">WORKSPACE</div>
       <nav className="side-nav" aria-label="Main navigation">
-        {NAV.map(({ id, label, icon: Icon }) => <button key={id} aria-label={label} className={`nav-link ${tab === id || (tab === 'trainingdetail' && id === 'training') ? 'active' : ''}`} onClick={() => setTab(id)}>
+        {NAV.filter(({ id }) => !learner || ['training', 'account'].includes(id)).map(({ id, label, icon: Icon }) => <button key={id} aria-label={label} className={`nav-link ${tab === id || (tab === 'trainingdetail' && id === 'training') ? 'active' : ''}`} onClick={() => setTab(id)}>
           <Icon size={17} strokeWidth={1.8}/><span>{label}</span>{id === 'review' && drafts.length > 0 && <em>{drafts.length}</em>}
         </button>)}
       </nav>
@@ -221,9 +218,11 @@ export default function App() {
         {tab === 'ask' && <Assistant question={question} setQuestion={setQuestion} answer={answer} sourceType={sourceType} setSourceType={setSourceType} language={language} setLanguage={setLanguage} busy={busy} sourcesCount={sources.length} onAsk={ask}/>}
         {tab === 'review' && <Review procedures={filteredProcedures} selected={selected} edit={edit} setEdit={setEdit} search={search} setSearch={setSearch} status={procedureFilter} setStatus={setProcedureFilter} busy={busy} onChoose={chooseProcedure} onSave={saveProcedure} onReview={review}/>}
         {tab === 'discovery' && <VideoAnalysisWorkspace sources={sources.filter((source) => source.source_type === 'video')} onDraft={createDraft} externalBusy={busy} onOpenProcedure={(procedure) => { chooseProcedure(procedure); setTab('review'); }}/>}
+        {tab === 'account' && <Account user={user} onUser={onUser}/>}
+        {tab === 'training' && learner && <TrainingHistory records={progress} procedures={approved} loading={loading} onRefresh={refresh}/>}
         {tab === 'training' && <TrainingLibrary procedures={approved} loading={loading} search={search} setSearch={setSearch} onOpen={(procedure) => { chooseProcedure(procedure); setTab('trainingdetail'); }}/>}
         {tab === 'trainingdetail' && (currentTraining
-          ? <TrainingDetail key={selected.id} procedure={currentTraining} busy={busy} onSave={saveProgress}/>
+          ? <TrainingDetail trainee={user.username} key={selected.id} procedure={currentTraining} busy={busy} onSave={saveProgress}/>
           : <EmptyState title="Procedure changed or withdrawn" text="Reopen the latest approved instructions in the training library."
               action={<button className="button button-outline" onClick={() => setTab('training')}>Training library</button>}/>)}
         <footer className="footer"><span>SKILLBRIDGE AR <i>•</i> KNOWLEDGE CONTINUITY</span><span>Training instructions require local expert verification.</span></footer>
@@ -431,17 +430,17 @@ function TrainingLibrary({ procedures, loading, search, setSearch, onOpen }) {
   return <>
     <PageIntro title="Guidance that has passed expert review." text="Only approved procedures are available to learners. Open a procedure to work through its steps, confirm understanding, and launch AR guidance."/>
     <div className="library-toolbar"><label className="search-field"><Search size={16}/><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search approved procedures" aria-label="Search approved procedures"/></label><span><ShieldCheck size={15}/> {procedures.length} approved</span></div>
-    {loading ? <div className="surface"><SkeletonRows/></div> : list.length ? <div className="training-list">{list.map((procedure) => <article className="training-record" key={procedure.id}><div className="training-record-main"><div className="training-record-meta"><Status value="approved"/><span>SOP {procedure.id}</span></div><h2>{procedure.title}</h2><p>{procedure.description}</p><div className="procedure-facts"><span><ClipboardCheck size={14}/>{procedure.steps?.length || 0} steps</span><span><Wrench size={14}/>{procedure.tools?.length || 0} tools</span><span><ShieldAlert size={14}/>{procedure.warnings?.length || 0} safety notes</span></div></div><button className="button button-outline" onClick={() => onOpen(procedure)}>Open training <ArrowRight size={15}/></button></article>)}</div> : <section className="surface"><EmptyState icon={BookOpen} title={procedures.length ? 'No matching procedures' : 'No approved procedures yet'} text={procedures.length ? 'Try a different title or description.' : 'Reviewed and approved procedures will appear here for learners.'}/></section>}
+    {loading ? <div className="surface"><SkeletonRows/></div> : list.length ? <div className="training-list">{list.map((procedure) => <article className="training-record" key={procedure.id}><div className="training-record-main"><div className="training-record-meta"><Status value="approved"/><span>SOP {procedure.id}</span></div><h2>{procedure.title}</h2><p>{procedure.description}</p><div className="procedure-facts"><span><ClipboardCheck size={14}/>{procedure.steps?.length || 0} steps</span><span><Wrench size={14}/>{procedure.tools?.length || 0} tools</span><span><ShieldAlert size={14}/>{procedure.warnings?.length || 0} safety notes</span></div></div><button className="button button-outline" onClick={() => onOpen(procedure)}>{procedure.checkpoint ? "Resume training" : "Open training"} <ArrowRight size={15}/></button></article>)}</div> : <section className="surface"><EmptyState icon={BookOpen} title={procedures.length ? 'No matching procedures' : 'No approved procedures yet'} text={procedures.length ? 'Try a different title or description.' : 'Reviewed and approved procedures will appear here for learners.'}/></section>}
   </>;
 }
 
-function TrainingDetail({ procedure, busy, onSave }) {
-  const [index, setIndex] = useState(0);
-  const [checked, setChecked] = useState([]);
-  const [quiz, setQuiz] = useState('');
-  const [submitted, setSubmitted] = useState(false);
-  const [trainee, setTrainee] = useState('');
-  const payload = progressPayload(procedure, trainee, checked.length, quiz, submitted);
+function TrainingDetail({ procedure, trainee, busy, onSave }) {
+  const saved = procedure.checkpoint;
+  const [index, setIndex] = useState(saved?.step ?? 0);
+  const [checked, setChecked] = useState(saved?.reviewed ?? []);
+  const [quiz, setQuiz] = useState(answers[saved?.answer] || '');
+  const [submitted, setSubmitted] = useState(Boolean(saved?.answer));
+  const payload = progressPayload(procedure, trainee, checked, quiz, submitted, index);
   const steps = procedure.steps || [];
   const current = steps[index];
   const percent = steps.length ? Math.round((checked.length / steps.length) * 100) : 0;
@@ -455,13 +454,8 @@ function TrainingDetail({ procedure, busy, onSave }) {
     </section>
     <aside className="training-aside"><section className="surface aside-section"><div className="aside-title"><Wrench size={16}/><h3>Required tools</h3></div>{procedure.tools?.length ? <ul className="plain-list">{procedure.tools.map((tool, item) => <li key={item}>{displayValue(tool)}</li>)}</ul> : <p className="aside-empty">No tools listed.</p>}</section>
       <section className="surface aside-section safety-section"><div className="aside-title"><ShieldAlert size={16}/><h3>Safety notes</h3></div>{procedure.warnings?.length ? <ul className="plain-list">{procedure.warnings.map((warning, item) => <li key={item}>{displayValue(warning)}</li>)}</ul> : <p className="aside-empty">No additional notes listed. Follow local safety requirements.</p>}<small>Stop and ask an expert if conditions differ from this approved procedure.</small></section>
-      <section className="surface aside-section quiz-section"><div className="aside-title"><Gauge size={16}/><h3>Knowledge check</h3></div><p>If an instruction is unclear or the observed condition differs, what should you do?</p>{['Guess the next step', correctAnswer, 'Skip the instruction'].map((option) => <label className={`quiz-choice ${quiz === option ? 'selected' : ''}`} key={option}><input type="radio" name="quiz" value={option} checked={quiz === option} onChange={() => { setQuiz(option); setSubmitted(false); }}/>{option}</label>)}{submitted && <div className={`quiz-feedback ${quiz === correctAnswer ? 'correct' : 'incorrect'}`}>{quiz === correctAnswer ? 'Correct. Follow the site escalation process.' : 'Review the procedure and consult an expert when uncertain.'}</div>}{submitted ? null : <button className="text-action" disabled={!quiz} onClick={() => setSubmitted(true)}>Check answer <ArrowRight size={14}/></button>}</section>
-      <label className="form-control trainee-name">
-        <span>TRAINEE ALIAS <i>· optional</i></span>
-        <input value={trainee} onChange={(event) => setTrainee(event.target.value)} maxLength={120}
-          placeholder="Demo Trainee" autoComplete="off" disabled={busy}/>
-        <small>Visible on the dashboard. Use an alias instead of personal details.</small>
-      </label>
+      <section className="surface aside-section quiz-section"><div className="aside-title"><Gauge size={16}/><h3>Knowledge check</h3></div><p>If an instruction is unclear or the observed condition differs, what should you do?</p>{Object.values(answers).map((option) => <label className={`quiz-choice ${quiz === option ? 'selected' : ''}`} key={option}><input type="radio" name="quiz" value={option} checked={quiz === option} onChange={() => { setQuiz(option); setSubmitted(false); }}/>{option}</label>)}{submitted && <div className={`quiz-feedback ${quiz === correctAnswer ? 'correct' : 'incorrect'}`}>{quiz === correctAnswer ? 'Correct. Follow the site escalation process.' : 'Review the procedure and consult an expert when uncertain.'}</div>}{submitted ? null : <button className="text-action" disabled={!quiz} onClick={() => setSubmitted(true)}>Check answer <ArrowRight size={14}/></button>}</section>
+      <p className="save-hint">Saving as <strong>{trainee}</strong> · visible to your reviewers</p>
       <p className="save-hint" aria-live="polite">{payload.completed
         ? 'Ready to save as completed.'
         : 'Saving will record partial progress. Review every step and pass the knowledge check to complete training.'}</p>

@@ -5,7 +5,7 @@ import { correctAnswer, progressPayload, filterRecords } from '../src/training.j
 const procedure = { id: 9, title: 'Card inspection', updated_at: '2026-01-01T00:00:00.123456Z', steps: [{}, {}] };
 
 test('only a checked, correct answer and every reviewed step complete training', () => {
-  const progress = (count, answer, checked) => progressPayload(procedure, '  Pilot B  ', count, answer, checked);
+  const progress = (count, answer, checked) => progressPayload(procedure, '  Pilot B  ', [...Array(count).keys()], answer, checked, 1);
   for (const [count, answer, checked, score] of [
     [2, correctAnswer, false, 0], [2, '', false, 0], [2, 'Guess', true, 0], [1, correctAnswer, true, 100],
   ]) {
@@ -15,13 +15,14 @@ test('only a checked, correct answer and every reviewed step complete training',
   }
   assert.deepEqual(progress(2, correctAnswer, true), {
     trainee_name: 'Pilot B', procedure_id: 9, expected_updated_at: procedure.updated_at,
+    reviewed_indices: [0, 1], step_index: 1, answer: "escalate",
     completed_steps: 2, total_steps: 2, quiz_score: 100, completed: true,
   });
 });
 
-test('an empty alias retains the demo default and a zero-step procedure never completes', () => {
-  const result = progressPayload({ ...procedure, steps: [] }, '  ', 0, correctAnswer, true);
-  assert.equal(result.trainee_name, 'Demo Trainee');
+test('a zero-step procedure never completes', () => {
+  const result = progressPayload({ ...procedure, steps: [] }, 'operator', [], correctAnswer, true);
+  assert.equal(result.trainee_name, 'operator');
   assert.equal(result.completed, false);
 });
 

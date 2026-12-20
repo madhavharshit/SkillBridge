@@ -134,11 +134,26 @@ The Expo mobile app retrieves approved procedures from the backend. AR opens a b
 
 **Current limitation:** AR image tracking anchors instructional overlays to a recognized image; it does not independently verify whether a worker has physically completed an action. AI-generated procedures must be checked against the original source before operational use.
 
+### Accounts and organizations
+
+Choose **Create organization** on first use. Set a display name, a unique organization key, your username and a password of at least 12 characters. The first member is the administrator of that new workspace. Returning users sign in with the key, username and password.
+
+| Access | Trainee | Expert | Administrator |
+| --- | --- | --- | --- |
+| Approved library, personal progress and AR | Yes | Yes | Yes |
+| Upload, ask, analyze and draft | — | Yes | Yes |
+| Edit, approve, reject, see review history and team training records | — | Yes | Yes |
+| Rename the organization, invite people and manage access | — | — | Yes |
+
+In **Account**, create a role-specific invitation and privately share the organization key, username and single-use code. The recipient chooses **Join a team** on the web within 24 hours and sets their own password. Issuing another code for that username replaces the previous one. Administrators can revoke a code, change another member's role or disable and re-enable them. Access changes end the member's sessions. An administrator cannot disable or demote themselves. Keep a second administrator and store credentials safely. There is no email recovery service.
+
+Sessions last eight hours. Changing your password signs out all your devices. Expo keeps the session in memory and prompts for sign-in on a fresh launch. Each organization has its own library, retrieval results, review log and training history. See [upgrade instructions](docs/SELF_HOSTING.md#upgrading-an-existing-pilot) before importing pre-account data.
+
 ### Training records
 
-Use **Overview → Training records** to find a save by trainee alias, SOP or record number. The dashboard shows the latest 100 saves and distinguishes earlier revisions using the procedure's last update time. The database keeps the recorded score and step counts. It does not keep a snapshot of each instruction or the previous title.
+Select **Save training progress** on either device. A partial save restores the current step, reviewed steps and submitted quiz answer on the same approved revision. Reopen the library to resume. Completing a procedure or changing the approved revision starts the next attempt from the beginning. Each save remains a separate record.
 
-Both apps require all steps and a checked, correct quiz answer for completion. A partial save records progress but does not restore individual checkboxes on another device. The pilot trusts the client's reported quiz score and alias. Use it for practice, not certification.
+Trainees see their own history in **Training library**. Reviewers can search the latest 100 organization saves by username, SOP or record number under **Overview → Training records**. **Account → Review history** shows the latest 100 edits and decisions with reviewer names and procedure snapshots. Training is self-reported practice and does not certify physical performance.
 
 ## Project Structure
 
@@ -168,7 +183,7 @@ docker compose -f compose.selfhost.yml exec ollama ollama pull qwen2.5:3b
 
 Open **http://localhost:8080** and follow the [demo walkthrough](docs/demo/README.md). The text model is required for questions and SOP drafts. The first upload also downloads the embedding model. To try optional visual analysis, pull `qwen2.5vl:3b` in the Ollama container. Video transcription downloads Whisper on first use. Allow time, disk space, and internet access for initial image and model downloads. The default Ollama container runs without GPU configuration.
 
-This pilot binds to your own computer. The API has no login, so keep it on loopback and use the sample data until access controls are in place. The stack uses separate volumes from the development database. See [self-hosting and backup instructions](docs/SELF_HOSTING.md) for operation and troubleshooting.
+This pilot binds to your own computer. Create your organization before inviting others. Keep the pilot local and use sample data. The stack uses separate volumes from the development database. See [self-hosting and backup instructions](docs/SELF_HOSTING.md) for operation and troubleshooting.
 
 ### Manual development setup
 
@@ -211,10 +226,10 @@ npm run dev
 From the project root, in a separate terminal:
 
 ```bash
-python3 -m http.server 8080
+python3 -m http.server 8080 --directory ar
 ```
 
-The AR page is available at `http://localhost:8080/ar/`, assuming the page is located in the `ar/` folder.
+For this standalone AR server, set both AR environment URLs to `http://localhost:8080/`. Only the contents of the AR directory should be served. The Docker pilot uses `/ar/`.
 
 For physical-phone camera access, expose the AR server through HTTPS using your configured tunnel:
 
@@ -232,7 +247,7 @@ npm install
 npx expo start --lan -c
 ```
 
-Configure the mobile backend URL using your computer's LAN IP address, not `localhost`.
+Sign in with the same organization key and username as on the web. On a physical phone use a trusted HTTPS backend URL for credentials. For Android emulator testing, `adb reverse tcp:8000 tcp:8000` makes the local development API available at `http://localhost:8000`.
 
 Keep environment variables in local `.env` files and do not commit secrets. Follow the project's `.env.example` files for the exact configuration names.
 
@@ -266,6 +281,8 @@ GitHub Actions runs these checks, exports the Expo iOS and Android bundles, and 
 | `GET` | `/api/training/progress` | Retrieve the latest 100 training saves |
 
 For procedure updates, reviews and progress saves, send the procedure's `updated_at` value unchanged as `expected_updated_at`. A stale revision returns HTTP 409. Refresh and reopen the procedure before trying again. The field is optional for older clients.
+
+Send `X-SkillBridge: web` on writes, including `POST /api/auth/login` with JSON fields `organization`, `username` and `password`. Keep the returned HttpOnly cookie. Use the same hostname for web and API during development. Native clients use `X-SkillBridge: mobile` and send the returned token as a Bearer credential. Use `GET /api/auth/me` to verify identity and `POST /api/auth/logout` to revoke the session. Protected endpoints reject anonymous access.
 
 See `http://localhost:8000/docs` for request formats and response schemas.
 

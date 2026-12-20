@@ -1,12 +1,18 @@
 export const correctAnswer = 'Stop and ask the trainer';
 
-export function progressPayload(procedure, name, reviewedCount, answer, submitted) {
+export const answers = { guess: 'Guess the next step', escalate: correctAnswer, skip: 'Skip the instruction' };
+
+export function progressPayload(procedure, name, reviewed, answer, submitted, step = 0) {
+  const reviewedCount = reviewed.length;
   const total = procedure.steps?.length || 0;
   const passed = submitted && answer === correctAnswer;
   return {
     procedure_id: procedure.id,
     expected_updated_at: procedure.updated_at,
-    trainee_name: name.trim() || 'Demo Trainee',
+    trainee_name: name.trim(),
+    reviewed_indices: reviewed,
+    step_index: step,
+    answer: submitted ? Object.keys(answers).find((key) => answers[key] === answer) ?? null : null,
     completed_steps: reviewedCount,
     total_steps: total,
     quiz_score: passed ? 100 : 0,

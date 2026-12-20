@@ -171,8 +171,10 @@ def _run(source_id: int, force: bool = False):
     db = SessionLocal()
     started = time.monotonic()
     try:
-        job = db.query(VideoAnalysis).filter_by(source_id=source_id).one()
         source = db.get(Source, source_id)
+        if source and source.org_id is not None:
+            db.info["org_id"] = source.org_id
+        job = db.query(VideoAnalysis).filter_by(source_id=source_id).one()
         if not source or source.source_type != "video":
             raise ValueError("Selected source is not a video.")
         content_hash = _sha256_file(source.file_path)

@@ -7,6 +7,7 @@ def now_utc(): return datetime.now(timezone.utc)
 
 class Source(Base):
     __tablename__ = "sources"
+    org_id: Mapped[int | None] = mapped_column(ForeignKey("organizations.id"), index=True)
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     source_type: Mapped[str] = mapped_column(String(20), index=True)
     filename: Mapped[str] = mapped_column(String(255))
@@ -25,6 +26,7 @@ class KnowledgeChunk(Base):
 
 class Procedure(Base):
     __tablename__ = "procedures"
+    org_id: Mapped[int | None] = mapped_column(ForeignKey("organizations.id"), index=True)
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     title: Mapped[str] = mapped_column(String(255))
     description: Mapped[str] = mapped_column(Text, default="")
@@ -39,6 +41,8 @@ class Procedure(Base):
 
 class TrainingProgress(Base):
     __tablename__ = "training_progress"
+    member_id: Mapped[int | None] = mapped_column(ForeignKey("members.id"), index=True)
+    checkpoint: Mapped[str | None] = mapped_column(Text)
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     procedure_id: Mapped[int] = mapped_column(ForeignKey("procedures.id", ondelete="CASCADE"), index=True)
     trainee_name: Mapped[str] = mapped_column(String(120), default="Demo Trainee")
@@ -219,4 +223,50 @@ class VideoSOPDraftVersion(Base):
     model_name: Mapped[str] = mapped_column(String(120), default="")
     prompt_version: Mapped[str] = mapped_column(String(64), default="source-video-sop-v1")
     review_status: Mapped[str] = mapped_column(String(24), default="draft")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+
+
+class Organization(Base):
+    __tablename__ = "organizations"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    slug: Mapped[str] = mapped_column(String(48), unique=True)
+    name: Mapped[str] = mapped_column(String(100))
+
+
+class Member(Base):
+    __tablename__ = "members"
+    __table_args__ = (UniqueConstraint("org_id", "username"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), index=True)
+    username: Mapped[str] = mapped_column(String(60))
+    password_hash: Mapped[str] = mapped_column(String(256))
+    role: Mapped[str] = mapped_column(String(16))
+    active: Mapped[bool] = mapped_column(default=True)
+
+
+class LoginSession(Base):
+    __tablename__ = "login_sessions"
+    digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    member_id: Mapped[int] = mapped_column(ForeignKey("members.id"), index=True)
+    expires: Mapped[int]
+
+
+class Invite(Base):
+    __tablename__ = "invites"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), index=True)
+    digest: Mapped[str] = mapped_column(String(64), unique=True)
+    username: Mapped[str] = mapped_column(String(60))
+    role: Mapped[str] = mapped_column(String(16))
+    expires: Mapped[int]
+
+
+class ReviewEvent(Base):
+    __tablename__ = "review_events"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), index=True)
+    member_id: Mapped[int] = mapped_column(ForeignKey("members.id"))
+    procedure_id: Mapped[int] = mapped_column(ForeignKey("procedures.id"))
+    action: Mapped[str] = mapped_column(String(16))
+    snapshot: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)

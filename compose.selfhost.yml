@@ -24,6 +24,8 @@ services:
       dockerfile: deploy/api.Dockerfile
     environment:
       DATABASE_URL: postgresql+psycopg://skillbridge:skillbridge_pilot_local@db:5432/skillbridge
+      ALLOW_ORG_SIGNUP: "${ALLOW_ORG_SIGNUP:-1}"
+      COOKIE_SECURE: "${COOKIE_SECURE:-0}"
       STORAGE_DIR: /data
       HF_HOME: /model-cache
       OLLAMA_URL: http://ollama:11434/api/generate

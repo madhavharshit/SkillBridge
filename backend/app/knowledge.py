@@ -14,8 +14,8 @@ def get_embedder():
 
 class KnowledgeIndex:
     def __init__(self):
-        self.index = None
-        self.chunk_ids: list[int] = []
+        # Store each immutable index and ID mapping as one atomic snapshot.
+        self.snapshots = {}
 
     def rebuild(self, db: Session):
         rows = db.query(KnowledgeChunk).filter(KnowledgeChunk.embedding_json != "[]").all()
@@ -27,13 +27,13 @@ class KnowledgeIndex:
                 if vector: valid.append(vector); ids.append(row.id)
             except Exception: pass
         if not valid:
-            self.index, self.chunk_ids = None, []
+            self.snapshots[db.info.get("org_id")] = (None, [])
             return
         matrix = np.asarray(valid, dtype="float32")
         faiss.normalize_L2(matrix)
-        self.index = faiss.IndexFlatIP(matrix.shape[1])
-        self.index.add(matrix)
-        self.chunk_ids = ids
+        index = faiss.IndexFlatIP(matrix.shape[1])
+        index.add(matrix)
+        self.snapshots[db.info.get("org_id")] = (index, ids)
 
     def add_chunks(self, db: Session, rows: list[KnowledgeChunk]):
         if not rows: return
@@ -49,19 +49,21 @@ class KnowledgeIndex:
         if source_type:
             candidates = db.query(KnowledgeChunk).join(
                 Source, KnowledgeChunk.source_id == Source.id
-            ).filter(Source.source_type == source_type).all()
+            ).filter(Source.source_type == source_type, KnowledgeChunk.embedding_json != "[]").all()
             rows = candidates
             if not rows: return []
             matrix = np.asarray([json.loads(r.embedding_json) for r in rows], dtype="float32")
             qv = get_embedder().encode([query], convert_to_numpy=True, normalize_embeddings=True).astype("float32")
             scores = matrix @ qv[0]
             return [rows[i] for i in np.argsort(scores)[::-1][:top_k]]
-        if self.index is None or not self.chunk_ids:
+        org = db.info.get("org_id")
+        if org not in self.snapshots:
             self.rebuild(db)
-        if self.index is None: return []
+        index, chunk_ids = self.snapshots[org]
+        if index is None: return []
         qv = get_embedder().encode([query], convert_to_numpy=True, normalize_embeddings=True).astype("float32")
-        scores, positions = self.index.search(qv, min(top_k, len(self.chunk_ids)))
-        ids = [self.chunk_ids[p] for p in positions[0] if p >= 0]
+        scores, positions = index.search(qv, min(top_k, len(chunk_ids)))
+        ids = [chunk_ids[p] for p in positions[0] if p >= 0]
         if not ids: return []
         found = db.query(KnowledgeChunk).filter(KnowledgeChunk.id.in_(ids)).all()
         by_id = {r.id:r for r in found}

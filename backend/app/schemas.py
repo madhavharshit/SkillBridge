@@ -36,6 +36,9 @@ class ProgressRequest(ProcedureRevision):
     total_steps: int | None = Field(default=None, ge=1)
     quiz_score: int = Field(default=0, ge=0, le=100)
     completed: bool = False
+    reviewed_indices: list[int] | None = None
+    step_index: int = 0
+    answer: Literal["escalate", "guess", "skip"] | None = None
 
     @field_validator("trainee_name", mode="before")
     @classmethod

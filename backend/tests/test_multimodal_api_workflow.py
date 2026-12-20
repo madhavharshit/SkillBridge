@@ -11,7 +11,7 @@ os.environ["STORAGE_DIR"] = f"{_TEMP.name}/storage"
 sys.path.insert(0, "backend")
 
 from app.db import Base, engine, SessionLocal  # noqa: E402
-from app.db import get_db  # noqa: E402
+from app.access import staff  # noqa: E402
 from app.main import (  # noqa: E402
     app, create_draft, create_sop_proposal, generate_video_expert_questions, review_procedure,
     save_video_expert_answer, submit_sop_proposal, video_sop_drafts,
@@ -42,11 +42,11 @@ class MultimodalWorkflowTests(unittest.TestCase):
             with SessionLocal() as db:
                 yield db
 
-        app.dependency_overrides[get_db] = override_get_db
+        app.dependency_overrides[staff] = override_get_db
         try:
             return TestClient(app).get(f"/api/sources/{source_id}/evidence-timeline")
         finally:
-            app.dependency_overrides.pop(get_db, None)
+            app.dependency_overrides.pop(staff, None)
 
     def test_evidence_timeline_endpoint_returns_existing_run_and_sequence_data(self):
         with SessionLocal() as db:
@@ -723,10 +723,18 @@ class MultimodalWorkflowTests(unittest.TestCase):
 
 class TrainingWorkflowTests(unittest.TestCase):
     def setUp(self):
-        self.client = TestClient(app)
+        from app.models import Organization
+        import secrets
+        self.client = TestClient(app, headers={"X-SkillBridge": "web"})
+        slug = secrets.token_hex(8)
+        result = self.client.post("/api/auth/register", json=dict(
+            organization=slug, name="Pilot", username="pilot", password=secrets.token_urlsafe()))
+        self.assertEqual(result.status_code, 200)
+        with SessionLocal() as db:
+            org_id = db.query(Organization).filter_by(slug=slug).one().id
         self.addCleanup(self.client.close)
         with SessionLocal() as db:
-            procedure = Procedure(title="Card inspection", steps_json=json.dumps([
+            procedure = Procedure(org_id=org_id, title="Card inspection", steps_json=json.dumps([
                 {"instruction": "Read the card."}, {"instruction": "Compare the label."},
             ]))
             db.add(procedure)
@@ -757,7 +765,7 @@ class TrainingWorkflowTests(unittest.TestCase):
         rows = self.records()
         self.assertEqual([r["id"] for r in rows], [complete.json()["id"], pending.json()["id"], partial.json()["id"]])
         self.assertEqual([r["completed"] for r in rows], [True, False, False])
-        self.assertEqual(rows[0]["trainee_name"], "Pilot A")
+        self.assertEqual(rows[0]["trainee_name"], "pilot")
         self.assertTrue(rows[0]["created_at"])
         self.client.post(self.path + "/review", json={"action": "reject"})
         self.assertEqual(self.save().status_code, 404)
