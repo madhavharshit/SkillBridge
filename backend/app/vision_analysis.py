@@ -173,8 +173,8 @@ def _call_structured(prompt: str, image_paths: list[str], schema: dict, validato
         except VisionResponseError as exc:
             last_error = exc
             if attempt == 0:
-                logger.warning("Malformed vision response; retrying once: source_id=%s model=%s reason=%s output=%r",
-                               source_id, VISION_MODEL, str(exc), content[:400])
+                logger.warning("Malformed vision response; retrying once: source_id=%s model=%s reason=%s characters=%s",
+                               source_id, VISION_MODEL, str(exc), len(content))
     logger.error("Vision response invalid after one retry: source_id=%s model=%s reason=%s", source_id, VISION_MODEL, last_error)
     raise VisionResponseError(f"Vision model '{VISION_MODEL}' did not return the required structured response after one retry: {last_error}. Check Ollama/model compatibility and retry analysis.")
 

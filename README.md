@@ -136,7 +136,7 @@ The Expo mobile app retrieves approved procedures from the backend. AR opens a b
 
 ### Accounts and organizations
 
-Choose **Create organization** on first use. Set a display name, a unique organization key, your username and a password of at least 12 characters. The first member is the administrator of that new workspace. Returning users sign in with the key, username and password.
+For the local pilot choose **Create organization** on first use. In production the host operator creates organizations. Set a display name, a unique organization key, your username and a password of at least 12 characters. The first member is the administrator of that new workspace. Returning users sign in with the key, username and password.
 
 | Access | Trainee | Expert | Administrator |
 | --- | --- | --- | --- |
@@ -145,7 +145,7 @@ Choose **Create organization** on first use. Set a display name, a unique organi
 | Edit, approve, reject, see review history and team training records | — | Yes | Yes |
 | Rename the organization, invite people and manage access | — | — | Yes |
 
-In **Account**, create a role-specific invitation and privately share the organization key, username and single-use code. The recipient chooses **Join a team** on the web within 24 hours and sets their own password. Issuing another code for that username replaces the previous one. Administrators can revoke a code, change another member's role or disable and re-enable them. Access changes end the member's sessions. An administrator cannot disable or demote themselves. Keep a second administrator and store credentials safely. There is no email recovery service.
+In **Account**, create a role-specific invitation and privately share the organization key, username and single-use code. The recipient chooses **Join a team** on the web within 24 hours and sets their own password. Issuing another code for that username replaces the previous one. Administrators can revoke a code, change another member's role or disable and re-enable them. Access changes end the member's sessions. An administrator cannot disable or demote themselves. Keep a second administrator and store credentials safely. Production operators can [reset an account locally](docs/PRODUCTION.md#provision-and-verify). There is no email recovery service.
 
 Sessions last eight hours. Changing your password signs out all your devices. Expo keeps the session in memory and prompts for sign-in on a fresh launch. Each organization has its own library, retrieval results, review log and training history. See [upgrade instructions](docs/SELF_HOSTING.md#upgrading-an-existing-pilot) before importing pre-account data.
 
@@ -171,6 +171,10 @@ SkillBridge-AR/
 ```
 
 ## Setup and Execution
+
+### Production deployment
+
+Use the [HTTPS deployment and recovery guide](docs/PRODUCTION.md) for a dedicated host. Production requires a certificate, private database secrets and an operator-created organization. Readiness checks, role restrictions and credential recovery are exercised by CI. The demo configuration below is for local use.
 
 ### Quick start with Docker Compose
 

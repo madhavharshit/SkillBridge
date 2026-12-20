@@ -309,7 +309,7 @@ def _run(source_id: int, force: bool = False):
                 for row in group:
                     row.screening_status = "fallback"
                     row.selected_for_detail = row in fallback
-                    row.selection_reason = "deterministic motion/transcript/baseline fallback; screening failed: " + str(exc)[:200]
+                    row.selection_reason = "deterministic motion/transcript/baseline fallback; screening failed: " + type(exc).__name__
                 contact_selected.extend(fallback)
                 warnings.append(f"Contact sheet {sheet_index // config.VIDEO_CONTACT_SHEET_SIZE + 1} used deterministic fallback.")
             run.metrics_json = json.dumps(metrics)
@@ -467,7 +467,7 @@ def _run(source_id: int, force: bool = False):
                         error_text = str(exc)
                     if frame.analysis_status != "completed":
                         frame.analysis_status = "failed"
-                        frame.analysis_json = json.dumps({"error": error_text[:500], "evidence_type": "unresolved"})
+                        frame.analysis_json = json.dumps({"error": "Frame analysis failed." if config.PRODUCTION else error_text[:500], "evidence_type": "unresolved"})
                         failed_frame_ids.add(frame.id)
                 window = group_windows[group_index]
                 if window:
@@ -596,10 +596,10 @@ def _run(source_id: int, force: bool = False):
         try:
             job = db.query(VideoAnalysis).filter_by(source_id=source_id).one_or_none()
             if job:
-                job.status, job.error = "failed", str(exc)[:1000]
+                job.status, job.error = "failed", ("Video analysis failed. Check service logs." if config.PRODUCTION else str(exc)[:1000])
             run = db.query(VideoPipelineRun).filter_by(source_id=source_id).order_by(VideoPipelineRun.id.desc()).first()
             if run:
-                run.status, run.stage, run.error = "failed", run.stage, str(exc)[:1000]
+                run.status, run.stage, run.error = "failed", run.stage, ("Video analysis failed. Check service logs." if config.PRODUCTION else str(exc)[:1000])
                 metrics = json.loads(run.metrics_json or "{}")
                 metrics["total_elapsed_seconds"] = round(time.monotonic() - started, 2)
                 run.metrics_json = json.dumps(metrics)

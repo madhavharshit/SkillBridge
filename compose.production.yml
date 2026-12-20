@@ -1,0 +1,126 @@
+name: skillbridge-production
+x-logging: &logs
+  driver: local
+  options: { max-size: "10m", max-file: "5" }
+x-api: &runtime
+  image: ${COMPOSE_PROJECT_NAME:-skillbridge-production}-api
+  user: "10001:10001"
+  read_only: true
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  tmpfs: ["/tmp:rw,nosuid,nodev,size=1g"]
+  logging: *logs
+  environment: &env
+    SB_ENV: production
+    SB_HOST: ${SB_HOST:?Set SB_HOST to the public hostname including nonstandard port}
+    ALLOW_ORG_SIGNUP: "0"
+    COOKIE_SECURE: "1"
+    CORS_ORIGINS: ""
+    STORAGE_DIR: /data
+    HOME: /tmp
+    HF_HOME: /model-cache
+    HF_HUB_DISABLE_TELEMETRY: "1"
+    OLLAMA_URL: http://ollama:11434/api/generate
+    DB_PASSWORD_FILE: /run/secrets/app_password
+  volumes:
+    - sources:/data
+    - models:/model-cache
+
+services:
+  db:
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+    restart: unless-stopped
+    logging: *logs
+    environment:
+      POSTGRES_DB: skillbridge
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    command: [postgres, -c, log_min_error_statement=panic, -c, log_parameter_max_length_on_error=0]
+    secrets: [db_password]
+    networks: [database]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres, -d, skillbridge]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+
+  migrate:
+    <<: *runtime
+    environment:
+      <<: *env
+      DB_OWNER_PASSWORD_FILE: /run/secrets/db_password
+    command: [python, -m, app.migrate]
+    secrets: [db_password, app_password]
+    depends_on:
+      db: {condition: service_healthy}
+    networks: [database]
+
+  ollama:
+    image: ollama/ollama:0.40.22@sha256:d7edb5650ebf7affccf385e66c64dd65c73bb4d49b8d56f9d1250f5873ffcc06
+    restart: unless-stopped
+    logging: *logs
+    volumes: [ollama:/root/.ollama]
+    environment: { OLLAMA_NO_CLOUD: "1" }
+    networks: [inference]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD, ollama, list]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+  api:
+    <<: *runtime
+    build: { context: ., dockerfile: deploy/api.Dockerfile }
+    restart: unless-stopped
+    secrets: [app_password]
+    command: [python, -m, uvicorn, app.main:app, --host, 0.0.0.0, --port, "8000", --workers, "1", --no-access-log, --no-server-header, --no-proxy-headers]
+    networks: [frontend, database, inference]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      ollama: {condition: service_healthy}
+    stop_grace_period: 90s
+    pids_limit: 512
+    mem_limit: ${SB_API_MEMORY:-6g}
+    healthcheck:
+      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/ready', timeout=5)"]
+      interval: 10s
+      timeout: 6s
+      retries: 8
+      start_period: 30s
+
+  web:
+    build: {context: ., dockerfile: deploy/web.Dockerfile}
+    restart: unless-stopped
+    logging: *logs
+    entrypoint: [nginx, -c, /etc/nginx/production.conf, -g, "daemon off;"]
+    user: "101:101"
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    tmpfs: ["/tmp:rw,nosuid,nodev,size=512m"]
+    secrets: [fullchain, tls_key]
+    ports: ["${SB_BIND:-127.0.0.1}:${SB_PORT:-443}:8443"]
+    networks: [frontend]
+    depends_on:
+      api: {condition: service_healthy}
+
+secrets:
+  db_password:
+    file: ${SB_SECRETS:?Set an absolute path to the private secrets directory}/db_password
+  app_password:
+    file: ${SB_SECRETS}/app_password
+  fullchain:
+    file: ${SB_SECRETS}/fullchain.pem
+  tls_key:
+    file: ${SB_SECRETS}/privkey.pem
+networks:
+  database: {internal: true}
+  frontend: {}
+  inference: {}
+volumes:
+  pgdata: {}
+  sources: {}
+  models: {}
+  ollama: {}

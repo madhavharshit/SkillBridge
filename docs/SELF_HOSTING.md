@@ -1,5 +1,7 @@
 # Self-hosted SkillBridge pilot
 
+For an HTTPS deployment with operator-managed organizations, use the [production guide](PRODUCTION.md).
+
 Use the [Docker quick start](../README.md#quick-start-with-docker-compose) on a single machine. PostgreSQL stores the source metadata, indexed excerpts, procedures, and progress. Uploaded files and analysis artifacts live in a separate volume. Ollama and the API have model caches in their own volumes. The browser uses the web container's same-origin API proxy.
 
 ## Run and troubleshoot

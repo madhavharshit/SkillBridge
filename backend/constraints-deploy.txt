@@ -1,0 +1,15 @@
+# Direct runtime versions verified in the Linux container build.
+torch==2.16.0
+faiss-cpu==1.16.1
+fastapi==0.168.3
+faster-whisper==1.2.1
+langchain-text-splitters==1.2.0
+psycopg==3.3.10
+pydantic-settings==2.16.4
+pypdf==7.4.2
+python-dotenv==1.2.4
+python-multipart==0.0.37
+requests==2.34.2
+sentence-transformers==6.3.0
+SQLAlchemy==2.1.10
+uvicorn==0.58.0

@@ -50,6 +50,38 @@ class OrganizationTests(unittest.TestCase):
         self.assertEqual(client.post("/api/auth/register", json=data).status_code, 400)
         return client, response.json()["id"]
 
+    def test_uploads_are_bounded_and_invalid_content_is_cleaned_up(self):
+        from app.config import UPLOAD_DIR
+        before = set(UPLOAD_DIR.iterdir())
+        guest = self.client()
+        self.assertEqual(guest.post("/api/documents/upload").status_code, 401)
+        learner, _ = self.join("reader")
+        self.assertEqual(learner.post("/api/videos/upload").status_code, 403)
+        for kind, name, data in [
+            ("documents", "manual.pdf", b"not pdf"),
+            ("documents", "manual.pdf", b"%PDF-1.7 broken"),
+            ("videos", "demo.mp4", b"not media"),
+            ("videos", "bad.mp3", b""),
+            ("videos", "list.m3u8", b"playlist"),
+        ]:
+            result = self.admin.post(f"/api/{kind}/upload", files={"file": (name, data)})
+            self.assertEqual(result.status_code, 400)
+        self.assertEqual(self.admin.get("/api/sources").json(), [])
+        self.assertEqual(set(UPLOAD_DIR.iterdir()), before)
+        self.assertEqual(self.admin.get("/api/ready").json()["status"], "ready")
+        with patch("app.main.TemporaryFile", side_effect=OSError("internal path")):
+            resp = self.admin.get("/api/ready")
+            self.assertEqual(resp.status_code, 503)
+            self.assertNotIn("internal path", resp.text)
+
+    def test_throttle_and_closed_signup(self):
+        with patch.dict(os.environ, ALLOW_ORG_SIGNUP="0"):
+            self.assertFalse(self.admin.get("/api/auth/options").json()["organization_signup"])
+        with patch("app.access.matches", return_value=False):
+            for _ in range(9):
+                self.assertEqual(self.admin.post("/api/auth/login", json=self.credentials).status_code, 401)
+            self.assertEqual(self.admin.post("/api/auth/login", json=self.credentials).status_code, 429)
+
     def test_sessions_and_passwords(self):
         guest = self.client()
         self.assertIn("HttpOnly", self.created.headers["set-cookie"])

@@ -13,6 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .db import get_db
+from .config import PRODUCTION
 from .models import Invite, LoginSession, Member, Organization, ReviewEvent
 
 router = APIRouter(prefix="/api")
@@ -75,6 +76,9 @@ _lock = threading.Lock()
 def throttle(request, username):
     now = time.monotonic()
     client = request.client.host if request.client else ""
+    if PRODUCTION:
+        # The only published listener overwrites this header from its TCP peer.
+        client = request.headers.get("x-real-ip", client)
     with _lock:
         while _attempts and now - _attempts[0][0] > 60:
             _attempts.popleft()
@@ -131,6 +135,11 @@ def admin(db: Session = Depends(staff)):
     return db
 
 
+@router.get("/auth/options")
+def options():
+    return {"organization_signup": not PRODUCTION and os.getenv("ALLOW_ORG_SIGNUP", "1") == "1"}
+
+
 @router.post("/auth/register")
 def register(body: Registration, request: Request, response: Response, db: Session = Depends(get_db)):
     throttle(request, body.username)
@@ -145,7 +154,7 @@ def register(body: Registration, request: Request, response: Response, db: Sessi
             role = invitation.role
             db.delete(invitation)
         else:
-            if os.getenv("ALLOW_ORG_SIGNUP", "1") != "1":
+            if not options()["organization_signup"]:
                 raise HTTPException(403, "Organization signup is closed. Ask for an invitation.")
             if not body.name.strip():
                 raise HTTPException(422, "Enter an organization name.")

@@ -2,6 +2,7 @@
 import argparse
 from sqlalchemy import update
 from .db import SessionLocal, engine
+from .config import PRODUCTION
 from .models import Organization, Source, Procedure
 from .tenancy import upgrade
 
@@ -24,7 +25,8 @@ if __name__ == "__main__":
     parser.add_argument("organization_key")
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
-    upgrade(engine)
+    if not PRODUCTION:
+        upgrade(engine)
     with SessionLocal() as session:
         claim(session, args.organization_key)
         if args.apply:

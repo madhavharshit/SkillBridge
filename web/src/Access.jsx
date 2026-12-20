@@ -30,6 +30,7 @@ function Role({ value, ...props }) {
 }
 
 export function Access({ Workspace }) {
+  const [signup, setSignup] = useState(false);
   const [user, setUser] = useState(null);
   const [mode, setMode] = useState('login');
   const [busy, setBusy] = useState(true);
@@ -44,6 +45,8 @@ export function Access({ Workspace }) {
     let live = true;
     const expire = () => change(null, 'Your session ended. Please sign in again.');
     window.addEventListener('session-ended', expire);
+    request('/api/auth/options').then((value) => { if (live) setSignup(value.organization_signup); })
+      .catch(() => { if (live) setSignup(false); });
     request('/api/auth/me').then((value) => { if (live) change(value); })
       .catch((e) => { if (live && e.status !== 401) setError(e.message); })
       .finally(() => { if (live) setBusy(false); });
@@ -78,7 +81,7 @@ export function Access({ Workspace }) {
         {error && <p role="alert">{error}</p>}
         <button className={primary} disabled={busy}><KeyRound size={16}/>{busy ? 'Please wait…' : modes[mode]}</button>
       </form>
-      <div className="access-row">{Object.entries(modes).filter(([id]) => mode !== id).map(([id, name]) =>
+      <div className="access-row">{Object.entries(modes).filter(([id]) => mode !== id && (id !== 'create' || signup)).map(([id, name]) =>
         <button className="text-action" disabled={busy} key={id} onClick={() => { setMode(id); setError(''); }}>{name}</button>)}</div>
     </section>
   </main>;

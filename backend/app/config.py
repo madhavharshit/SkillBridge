@@ -1,11 +1,19 @@
 import os
 from pathlib import Path
 
+from .production import database_url, public_host
+
+ENVIRONMENT = os.getenv("SB_ENV", "development")
+if ENVIRONMENT not in {"development", "production"}:
+    raise RuntimeError("SB_ENV must be development or production.")
+PRODUCTION = ENVIRONMENT == "production"
+PUBLIC_HOST = public_host() if PRODUCTION else None
+
 BASE_DIR = Path(__file__).resolve().parents[1]
 STORAGE_DIR = Path(os.getenv("STORAGE_DIR", str(BASE_DIR / "storage"))).resolve()
 UPLOAD_DIR = STORAGE_DIR / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-DATABASE_URL = os.getenv(
+DATABASE_URL = database_url() if PRODUCTION else os.getenv(
     "DATABASE_URL",
     "postgresql+psycopg://skillbridge:skillbridge_dev_only@localhost:5432/skillbridge",
 )

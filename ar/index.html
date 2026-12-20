@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
   <title>SkillBridge AR — Guided Instruction</title>
   <style>body{margin:0;font-family:system-ui;background:#101c2b;color:white}.top{position:fixed;z-index:10;top:0;left:0;right:0;padding:14px 16px;background:rgba(16,28,43,.85);backdrop-filter:blur(6px)}.top strong{font-size:14px}.top p{font-size:12px;color:#c8d3df;margin:6px 0 0}.safety{position:fixed;z-index:10;bottom:14px;left:12px;right:12px;padding:14px;border-radius:10px;border:1px solid #e05a5c;background:rgba(78,25,32,.92);font-size:13px;line-height:1.45}.safety b{display:block;color:#ffc6c6;margin-bottom:4px}#status{position:fixed;top:90px;left:12px;z-index:10;padding:8px 10px;background:rgba(16,28,43,.85);border-radius:6px;font-size:12px}</style>
-  <script src="https://aframe.io/releases/1.6.0/aframe.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/mind-ar@1.2.5/dist/mindar-image-aframe.prod.js"></script>
+  <script src="https://aframe.io/releases/1.6.0/aframe.min.js" crossorigin="anonymous" integrity="sha384-tVEbl7TUEnd3P8HoHIOqysRs2s8XW0iEfseiRgKkR9qRUtITLdOX+llejEgkop5S"></script>
+  <script src="https://cdn.jsdelivr.net/npm/mind-ar@1.2.5/dist/mindar-image-aframe.prod.js" crossorigin="anonymous" integrity="sha384-kcf/qSrCvp+E61nlypb+jERqjCMK7gpiAp/DLO+HRdq1hcccAtLHyUmK6l8bFMal"></script>
 </head>
 <body>
   <div class="top"><strong id="title">SkillBridge AR · Training Station</strong><p id="instruction">Point your camera at the training image target.</p></div>
@@ -23,18 +23,6 @@
       <a-text value="VERIFY BEFORE YOU ACT" color="#ffffff" align="center" width="0.9" position="0 0.05 0.01"></a-text>
     </a-entity>
   </a-scene>
-  <script>
-    const q=new URLSearchParams(location.search);
-    document.getElementById('title').textContent=q.get('title')||'SkillBridge AR · Training Station';
-    document.getElementById('instruction').textContent=q.get('step')||'Point your camera at the sample target image.';
-    document.getElementById('warning').textContent=q.get('warning')||'Follow site safety rules. If unsure, stop and ask a qualified trainer.';
-    document.getElementById('overlay-title').setAttribute('value',(q.get('title')||'APPROVED TRAINING').slice(0,46));
-    document.getElementById('overlay-step').setAttribute('value',(q.get('step')||'Step 1: Follow the approved procedure.').slice(0,130));
-    const status=document.getElementById('status');
-    document.querySelector('a-scene').addEventListener('arReady',()=>status.textContent='Camera ready — point at the sample image target.');
-    document.querySelector('a-scene').addEventListener('arError',e=>status.textContent='AR error: '+(e.detail?.error||'check camera permission and use HTTPS'));
-    document.getElementById('tracked-target').addEventListener('targetFound',()=>status.textContent='Image target found · instruction overlay active');
-    document.getElementById('tracked-target').addEventListener('targetLost',()=>status.textContent='Target lost · point at the training image');
-  </script>
+  <script src="./guidance.js"></script>
 </body>
 </html>

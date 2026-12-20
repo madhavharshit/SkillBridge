@@ -15,6 +15,8 @@ def upgrade(engine):
         ("training_progress", "checkpoint", "TEXT"),
     ]
     with engine.begin() as conn:
+        if engine.dialect.name == "postgresql":
+            conn.execute(text("ALTER TABLE video_sop_draft_versions ALTER COLUMN run_id DROP NOT NULL"))
         for table, column, ddl in additions:
             if column not in {c["name"] for c in inspect(conn).get_columns(table)}:
                 conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"))

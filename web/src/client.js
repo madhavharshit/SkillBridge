@@ -22,7 +22,11 @@ export async function request(path, options = {}) {
     const detail = Array.isArray(body.detail)
       ? body.detail.map(({ loc, msg }) => [loc?.at(-1), msg].filter(Boolean).join(' · ')).join(' ')
       : body.detail;
-    const error = new Error(detail || `Request failed (${response.status})`);
+    const id = response.headers.get('X-Request-ID');
+    const message = response.status === 429 ? 'Too many requests. Wait a minute and try again.'
+      : response.status === 413 ? 'The upload or request exceeds the server limit.'
+      : (detail || `Request failed (${response.status})`);
+    const error = new Error(message + (id && response.status >= 500 ? ` Request ID ${id}` : ''));
     error.status = response.status;
     throw error;
   }

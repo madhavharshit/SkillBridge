@@ -5,6 +5,9 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 const API = (process.env.EXPO_PUBLIC_API_URL || 'http://localhost:8000').replace(/\/$/, '');
 
 async function request(path, payload, token) {
+  if (!__DEV__ && !API.startsWith('https://')) {
+    throw new Error('Configure an HTTPS API address for this release.');
+  }
   const response = await fetch(API + path, {
     credentials: 'omit',
     method: payload ? 'POST' : 'GET',

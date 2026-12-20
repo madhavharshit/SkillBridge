@@ -72,7 +72,11 @@ function AppContent({ user, get, post, logout }) {
   const launchAR = () => {
     const instruction = asText(selected?.steps?.[step]?.instruction) || 'Follow the approved procedure';
     const warning = asText(selected?.warnings?.[0]) || 'Follow site safety requirements';
-    const url = `${AR}?title=${encodeURIComponent(asText(selected?.title) || 'Approved training')}`
+    if (!__DEV__ && !AR.startsWith('https://')) {
+      Alert.alert('AR unavailable', 'Configure a secure HTTPS AR address.');
+      return;
+    }
+    const url = `${AR}${__DEV__ ? '?' : '#'}title=${encodeURIComponent(asText(selected?.title) || 'Approved training')}`
       + `&step=${encodeURIComponent(instruction)}&warning=${encodeURIComponent(warning)}`;
     Linking.openURL(url).catch(() => Alert.alert('AR unavailable', 'Check the configured AR webpage URL.'));
   };

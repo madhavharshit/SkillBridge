@@ -85,3 +85,30 @@ jobs:
         run: docker compose -f compose.selfhost.yml logs --no-color
       - if: always()
         run: docker compose -f compose.selfhost.yml down --volumes
+
+  production:
+    name: Production HTTPS and access checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      SB_HOST: localhost:18443
+      SB_PORT: '18443'
+      SB_SECRETS: /tmp/skillbridge-ci-secrets
+      COMPOSE_PROJECT_NAME: production-ci
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate disposable local credentials
+        run: |
+          deploy/init-secrets.sh
+          openssl req -x509 -nodes -newkey rsa:2048 -days 1 -subj /CN=localhost \
+            -addext subjectAltName=DNS:localhost -keyout "$SB_SECRETS/privkey.pem" -out "$SB_SECRETS/fullchain.pem"
+          chmod 444 "$SB_SECRETS/"*.pem
+      - name: Build and start isolated stack
+        run: |
+          docker compose -f compose.production.yml build api web
+          docker compose -f compose.production.yml up --no-build --wait --wait-timeout 200
+      - run: python .github/scripts/production_smoke.py
+      - if: failure()
+        run: docker compose -f compose.production.yml logs --tail=50 --no-color
+      - if: always()
+        run: docker compose -f compose.production.yml down --volumes

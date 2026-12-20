@@ -17,3 +17,12 @@ mobile/.env
 skillbridge-db.dump
 skillbridge-sources.tar.gz
 .DS_Store
+
+# Local production configuration, certificates and backup artifacts
+.env
+.env.production*
+.production/
+*.key
+*.pem
+*.dump
+*.tar.gz

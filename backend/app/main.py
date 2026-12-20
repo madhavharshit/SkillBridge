@@ -1,21 +1,17 @@
-from importlib.resources import path
 from pathlib import Path
 from datetime import datetime, timezone
-import json, shutil, re, uuid
+import json, re
 import logging
 from typing import Literal
-from io import BytesIO
-from xml.parsers.expat import model
 from fastapi import Form
 
-from numpy import info
 from fastapi import FastAPI, Depends, UploadFile, File, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
-from pypdf import PdfReader
+from .uploads import receive
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from .db import engine, SessionLocal
 from .access import router, staff, signed_in
@@ -32,6 +28,7 @@ from .schemas import (AskRequest, ProcedureUpdate, ReviewRequest, ProgressReques
                       DiscoveryAnswerRequest, DecisionKnowledgeRequest, DecisionKnowledgeUpdate,
                       VideoExpertAnswerRequest)
 from .config import UPLOAD_DIR, CORS_ORIGINS, WHISPER_MODEL
+from tempfile import TemporaryFile
 from .knowledge import knowledge_index
 from .ai import (grounded_answer, draft_procedure, ollama, LocalModelError,
                  PROCEDURE_RESPONSE_SCHEMA)
@@ -45,17 +42,11 @@ from . import config as app_config
 
 logger = logging.getLogger(__name__)
 
-# Create tables at launch. The Postgres service must be running first.
-upgrade(engine)
-# Existing deployments created this provenance column as NOT NULL. A transcript
-# draft is independent of video analysis, so make its run association optional
-# without changing or deleting any existing version records.
-if engine.dialect.name == "postgresql":
-    with engine.begin() as connection:
-        connection.execute(text(
-            "ALTER TABLE video_sop_draft_versions ALTER COLUMN run_id DROP NOT NULL"
-        ))
-app = FastAPI(title="SkillBridge AR API", version="0.2.0", description="Organization-scoped knowledge, review and training.")
+# In production only the one-shot migration service has schema privileges.
+if not app_config.PRODUCTION:
+    upgrade(engine)
+app = FastAPI(title="SkillBridge AR API", version="0.3.0",
+              openapi_url=None if app_config.PRODUCTION else "/openapi.json")
 app.include_router(router)
 
 
@@ -69,11 +60,37 @@ async def validation_error(request, exc):
 
 @app.middleware("http")
 async def api_boundary(request: Request, call_next):
+    if app_config.PRODUCTION and request.url.path not in {"/api/ready", "/api/health"}:
+        if request.headers.get("host") != app_config.PUBLIC_HOST or request.headers.get("x-forwarded-proto") != "https":
+            return JSONResponse({"detail": "Use the configured HTTPS address."}, status_code=400)
+        if request.headers.get("origin") not in (None, "https://" + app_config.PUBLIC_HOST):
+            return JSONResponse({"detail": "Untrusted request origin."}, status_code=403)
     # Require a non-simple header even for forms/login. Browser cross-origin
     # writers must pass the explicit CORS allowlist before sending cookies.
     if request.method not in {"GET", "HEAD", "OPTIONS"} and request.headers.get("X-SkillBridge") not in {"web", "mobile"}:
         return JSONResponse({"detail": "Send the X-SkillBridge client header."}, status_code=403)
-    response = await call_next(request)
+    # FastAPI normally parses multipart data before running dependencies.
+    # Check upload credentials before the multipart parser allocates disk.
+    try:
+        if request.method == "POST" and request.url.path.rstrip("/") in {
+            "/api/videos/upload", "/api/documents/upload"
+        }:
+            from starlette.concurrency import run_in_threadpool
+            def authorize_upload():
+                with SessionLocal() as db:
+                    staff(signed_in(request, db))
+            try:
+                await run_in_threadpool(authorize_upload)
+            except HTTPException as exc:
+                return JSONResponse({"detail": exc.detail}, status_code=exc.status_code,
+                                    headers={"Cache-Control": "private, no-store"})
+        response = await call_next(request)
+    except Exception as exc:
+        if not app_config.PRODUCTION:
+            raise
+        logger.error("Request failed id=%s type=%s", request.headers.get("x-request-id"), type(exc).__name__)
+        return JSONResponse({"detail": "Service error. Contact the operator with the request ID."},
+                            status_code=500, headers={"Cache-Control": "no-store"})
     if request.url.path.startswith("/api/"):
         response.headers["Cache-Control"] = "private, no-store"
     return response
@@ -110,50 +127,42 @@ def make_chunks(db, source, entries):
 @app.get("/api/health")
 def health(): return {"status":"ok","service":"SkillBridge AR API"}
 
+@app.get("/api/ready")
+def ready():
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT id FROM organizations LIMIT 1"))
+        with TemporaryFile(dir=UPLOAD_DIR) as probe:
+            probe.write(b"ok")
+    except Exception:
+        return JSONResponse({"status": "unavailable"}, status_code=503)
+    return {"status": "ready"}
+
+
 @app.post("/api/documents/upload")
-async def upload_document(file: UploadFile=File(...), db: Session=Depends(staff)):
-    filename = Path(file.filename or "manual.pdf").name
-    if not filename.lower().endswith(".pdf"): raise HTTPException(400,"Please upload a PDF manual or SOP.")
-    data = await file.read()
-    if len(data) > 30*1024*1024: raise HTTPException(413,"MVP upload limit is 30 MB.")
-    path=UPLOAD_DIR / f"{uuid.uuid4().hex}_{filename}"; path.write_bytes(data)
-    try: reader=PdfReader(BytesIO(data))
-    except Exception as e: path.unlink(missing_ok=True); raise HTTPException(400,f"Unable to read PDF: {e}")
-    entries=[]
-    for page_no, page in enumerate(reader.pages, start=1):
-        text = re.sub(
-            r"\s+",
-            " ",
-            (page.extract_text() or "")
-        ).strip()
-        if not text: continue
-        for idx, chunk in enumerate(splitter.split_text(text)):
-            entries.append({"text":chunk,"source_ref":f"{filename} · page {page_no}"})
-    if not entries: path.unlink(missing_ok=True); raise HTTPException(400,"No extractable text found. This PDF may be scanned; use an OCR/text-readable PDF for this demo.")
+def upload_document(file: UploadFile=File(...), db: Session=Depends(staff)):
+    filename, path, entries = receive(file, splitter)
     source=Source(source_type="document",filename=filename,file_path=str(path)); db.add(source); db.commit(); db.refresh(source)
     count=make_chunks(db, source, entries)
     return {"source":source_out(source),"chunks_created":count,"message":"Document processed and indexed."}
 
 @app.post("/api/videos/upload")
-async def upload_video(file: UploadFile=File(...), db: Session=Depends(staff),language: str = Form("auto")):
-    filename=Path(file.filename or "expert-demo.mp4").name
-    if Path(filename).suffix.lower() not in {".mp4",".mov",".m4v",".webm",".mkv",".mp3",".wav",".m4a"}: raise HTTPException(400,"Supported: mp4, mov, m4v, webm, mkv, mp3, wav, m4a.")
-    data=await file.read()
-    if len(data)>200*1024*1024: raise HTTPException(413,"MVP upload limit is 200 MB.")
-    path=UPLOAD_DIR / f"{uuid.uuid4().hex}_{filename}"; path.write_bytes(data)
+def upload_video(file: UploadFile=File(...), db: Session=Depends(staff),
+                 language: Literal["auto", "ja", "en"] = Form("auto")):
+    filename, path = receive(file)
     source=Source(source_type="video",filename=filename,file_path=str(path)); db.add(source); db.commit(); db.refresh(source)
     try:
         transcription, info = transcribe_video(str(path), language, filename)
         detected_language = info.language
         language_probability = float(info.language_probability)
     except Exception as e:
-        logger.exception("Video transcription failed: source_id=%s filename=%s requested_language=%s model=%s", source.id, filename, language, WHISPER_MODEL)
+        logger.error("Transcription failed: source_id=%s language=%s model=%s type=%s", source.id, language, WHISPER_MODEL, type(e).__name__)
         return {"source": source_out(source), "chunks_created": 0, "transcript": [],
                 "transcription": {"status": "failed", "requested_language": language,
                     "detected_language": None, "language_probability": None, "segment_count": 0,
                     "transcript_characters": 0, "usable_text": False, "accuracy_verified": False,
                     "warning": "Transcription failed; the original video was retained. Re-upload with the intended language or continue with visual-only analysis.",
-                    "error": str(e)[:500]},
+                    "error": "No usable speech or transcription service unavailable."},
                 "message": "Video stored, but transcription failed. Visual-only analysis remains available."}
     count=make_chunks(db, source, transcription)
     transcript_length = sum(len(item["text"]) for item in transcription)
@@ -162,8 +171,8 @@ async def upload_video(file: UploadFile=File(...), db: Session=Depends(staff),la
         language_warning = f"Requested {language}, but Whisper detected {detected_language}. Review transcript language and accuracy before drafting."
     elif language_probability < 0.55:
         language_warning = "Whisper language confidence is low. Review the transcript before drafting."
-    logger.info("Video transcription complete: source_id=%s filename=%s requested_language=%s detected_language=%s language_probability=%.3f segments=%s transcript_characters=%s usable_text=%s chunks=%s",
-                source.id, filename, language, detected_language, language_probability, len(transcription), transcript_length, bool(transcript_length), count)
+    logger.info("Video transcription complete: source_id=%s requested_language=%s detected_language=%s language_probability=%.3f segments=%s transcript_characters=%s usable_text=%s chunks=%s",
+                source.id, language, detected_language, language_probability, len(transcription), transcript_length, bool(transcript_length), count)
     return {"source":source_out(source),"chunks_created":count,"transcript":transcription,
             "transcription":{"status":"completed" if transcript_length else "empty","requested_language":language,"detected_language":detected_language,
                              "language_probability":language_probability,"segment_count":len(transcription),
@@ -723,12 +732,12 @@ def create_draft(
     try:
         data = draft_procedure(source.filename, excerpts, output_language=language, document_source=True)
     except ValueError as exc:
-        logger.warning("SOP draft refused: source_id=%s reason=%s", source.id, str(exc))
+        logger.warning("SOP draft refused: source_id=%s type=%s", source.id, type(exc).__name__)
         raise HTTPException(422, str(exc)) from exc
     if data.get("evidence_quality") == "limited":
         limited_note = "LIMITED DRAFT: " + (data.get("validation_explanation") or "Only some actions are supported; expert review must fill evidence gaps.")
         data["warnings"] = [*data.get("warnings", []), limited_note]
-        logger.info("Limited SOP draft created: source_id=%s reason=%s", source.id, limited_note)
+        logger.info("Limited SOP draft created: source_id=%s", source.id)
     p=Procedure(title=data.get("title",f"Draft — {source.filename}"),description=data.get("description","AI draft; expert review required."),tools_json=json.dumps(data.get("tools",[])),warnings_json=json.dumps(data.get("warnings",[])),steps_json=json.dumps(data.get("steps",[])),source_id=source.id,status="draft")
     db.add(p); db.commit(); db.refresh(p)
     return procedure_out(p)
