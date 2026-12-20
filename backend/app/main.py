@@ -837,6 +837,8 @@ def save_progress(body: ProgressRequest, db: Session = Depends(signed_in)):
         raise HTTPException(422, "Review every step and pass the knowledge check to finish training.")
     member = db.info["member"]
     checkpoint = None
+    if body.reviewed_indices is None and (body.completed or body.quiz_score):
+        raise HTTPException(422, "Submit reviewed steps and the checked answer to record a score.")
     if body.reviewed_indices is not None:
         indices = set(body.reviewed_indices)
         if (len(indices) != len(body.reviewed_indices) or len(indices) != body.completed_steps

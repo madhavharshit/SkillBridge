@@ -742,7 +742,7 @@ class TrainingWorkflowTests(unittest.TestCase):
             self.pid = procedure.id
         self.path = f"/api/procedures/{self.pid}"
         self.progress = dict(procedure_id=self.pid, trainee_name="  Pilot A  ", completed_steps=2,
-                             total_steps=2, quiz_score=100, completed=True)
+                             total_steps=2, quiz_score=100, completed=True, reviewed_indices=[0, 1], answer="escalate")
 
     def review(self, **extra):
         return self.client.post(self.path + "/review", json={"action": "approve", **extra})
@@ -756,9 +756,9 @@ class TrainingWorkflowTests(unittest.TestCase):
     def test_only_approved_training_can_record_partial_and_complete_saves(self):
         self.assertEqual(self.save().status_code, 404)
         self.assertEqual(self.review().status_code, 200)
-        partial = self.save(completed_steps=1, completed=False)
+        partial = self.save(completed_steps=1, completed=False, reviewed_indices=[0])
         self.assertEqual(partial.status_code, 200)
-        pending = self.save(quiz_score=0, completed=False)
+        pending = self.save(quiz_score=0, completed=False, answer=None)
         self.assertEqual(pending.status_code, 200)
         complete = self.save()
         self.assertEqual(complete.status_code, 200)
@@ -773,7 +773,7 @@ class TrainingWorkflowTests(unittest.TestCase):
 
     def test_impossible_progress_is_never_persisted(self):
         self.review()
-        for invalid in (dict(completed_steps=-1), dict(completed_steps=3), dict(quiz_score=-1),
+        for invalid in (dict(reviewed_indices=None), dict(completed_steps=-1), dict(completed_steps=3), dict(quiz_score=-1),
                         dict(quiz_score=101), dict(trainee_name="  "), dict(trainee_name="x" * 121),
                         dict(completed_steps=1), dict(quiz_score=0), dict(quiz_score=99)):
             with self.subTest(invalid=invalid):
