@@ -15,6 +15,8 @@ It transforms technical manuals and training videos into searchable knowledge, g
 - **AR Guidance:** Recognize a configured image target and display the selected procedure's current instruction and safety warning.
 - **Multilingual Support:** English and Japanese options for supported question-answering and SOP-drafting workflows.
 
+See [Checking answers and reviewing SOP evidence](docs/AI_QUALITY.md) for source filters, bilingual examples, PDF page ranges and the limits of automated checks.
+
 ## Application Screenshots
 
 ### 1. Dashboard Overview

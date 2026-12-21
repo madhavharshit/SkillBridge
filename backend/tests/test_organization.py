@@ -146,6 +146,43 @@ class OrganizationTests(unittest.TestCase):
         self.assertEqual(operator.get("/api/sources").status_code, 401)
         self.assertEqual(operator.post("/api/auth/login", json=login).status_code, 401)
 
+    def test_file_filter_page_selection_and_role_scoped_references(self):
+        other = self.client()
+        other.post("/api/auth/register", json=dict(self.credentials, organization=secrets.token_hex(8), name="Other"))
+        trainee, _ = self.join("trainee")
+        pdf = Path(__file__).resolve().parents[2] / "docs/demo/demo-work-instruction.pdf"
+        with patch("app.knowledge.get_embedder") as embed:
+            embed.return_value.encode.side_effect = lambda texts, **kw: np.ones((len(texts), 3), dtype="float32")
+            ids = [self.admin.post("/api/documents/upload",
+                   files={"file": ("demo.pdf", pdf.read_bytes())}).json()["source"]["id"] for _ in range(2)]
+            sid = ids[-1]
+            body = dict(question="What code is printed?", source_type="document", source_id=sid)
+            with patch("app.ai.ollama", side_effect=[
+                    '{"status":"answered","answer":"The code is SB-01.","citations":[1]}',
+                    '{"verdict":"supported"}']):
+                answer = self.admin.post("/api/ask", json=body).json()
+            self.assertTrue(answer["grounded"])
+            self.assertEqual({item["source_id"] for item in answer["sources"]}, {sid})
+            self.assertEqual(answer["citations"], [answer["sources"][0]["chunk_id"]])
+            link = f"/api/sources/{sid}/passages"
+            query = dict(reference=answer["sources"][0]["reference"])
+            self.assertIn("SB-01", self.admin.get(link, params=query).text)
+            self.assertEqual(other.get(link, params=query).status_code, 404)
+            self.assertEqual(trainee.get(link, params=query).status_code, 403)
+            self.assertEqual(other.post("/api/ask", json=body).status_code, 404)
+            for overrides, code in [({"source_type": "video"}, 404), ({"source_type": "unknown"}, 422),
+                                    ({"question": "   "}, 422)]:
+                self.assertEqual(self.admin.post("/api/ask", json={**body, **overrides}).status_code, code)
+            path = f"/api/procedures/draft/{sid}"
+            with patch("app.main.draft_procedure", side_effect=RuntimeError("should not draft")) as draft:
+                for params in [{"first_page": 1}, {"first_page": 2, "last_page": 1},
+                               {"first_page": 9, "last_page": 9}]:
+                    self.assertEqual(self.admin.post(path, params=params).status_code, 422)
+                draft.assert_not_called()
+            with patch("app.ai.ollama", return_value=None):
+                self.assertEqual(self.admin.post(path).status_code, 502)
+            self.assertEqual(self.admin.get("/api/procedures").json(), [])
+
     def test_pdf_review_resume_and_isolation(self):
         other = self.client()
         other.post("/api/auth/register", json=dict(self.credentials, organization=secrets.token_hex(8), name="Other"))

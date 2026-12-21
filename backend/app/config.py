@@ -48,3 +48,5 @@ VIDEO_EXPERT_QUESTION_LIMIT = max(1, min(12, int(os.getenv("VIDEO_EXPERT_QUESTIO
 VIDEO_SOP_CONTEXT_CHAR_LIMIT = max(4000, int(os.getenv("VIDEO_SOP_CONTEXT_CHAR_LIMIT", "20000")))
 VIDEO_SOP_EVIDENCE_PACKET_CHAR_LIMIT = max(1500, int(os.getenv("VIDEO_SOP_EVIDENCE_PACKET_CHAR_LIMIT", "7000")))
 CORS_ORIGINS = [x.strip() for x in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://localhost:8081").split(",") if x.strip()]
+
+TEXT_CONTEXT_TOKENS = max(4096, int(os.getenv("TEXT_CONTEXT_TOKENS", "16384")))

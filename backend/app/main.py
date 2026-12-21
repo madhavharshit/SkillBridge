@@ -690,50 +690,76 @@ def update_decision_knowledge(knowledge_id: int, body: DecisionKnowledgeUpdate, 
 
 @app.post("/api/ask")
 def ask(body: AskRequest, db: Session=Depends(staff)):
-    found=knowledge_index.search(db,body.question,top_k=5,source_type=body.source_type)
-    sources=[]
-    from .models import Source as SourceModel
+    if body.source_id is not None:
+        selected = db.get(Source, body.source_id)
+        if selected is None or (body.source_type and selected.source_type != body.source_type):
+            raise HTTPException(404, "No matching source in this workspace.")
+    found = knowledge_index.search(db, body.question, top_k=5, source_type=body.source_type,
+                                   source_id=body.source_id)
+    chunks, sources = [], []
     for ch in found:
-        src=db.get(SourceModel,ch.source_id)
-        sources.append({"chunk_id":ch.id,"source_id":ch.source_id,"filename":src.filename if src else "Unknown source","source_type":src.source_type if src else "unknown","reference":ch.source_ref,"timestamp_start":ch.start_seconds,"timestamp_end":ch.end_seconds,"excerpt":ch.text[:700]})
-    # Protect source-specific filters and citation provenance at the API boundary.
-    if body.source_type:
-        found = [chunk for chunk in found if db.get(KnowledgeChunk, chunk.id).source_id in {
-            source.id for source in db.query(Source).filter(Source.source_type == body.source_type).all()
-        }]
-        allowed_ids = {chunk.id for chunk in found}
-        sources = [item for item in sources if item["chunk_id"] in allowed_ids]
-    result = grounded_answer(
-    body.question,
-    found,
-    sources,
-    response_language=body.response_language,
-    )
-    return result
+        src = db.get(Source, ch.source_id)
+        if (not src or (body.source_id and src.id != body.source_id)
+                or (body.source_type and src.source_type != body.source_type)
+                or ch.source_ref.lower().startswith("visual frame ·")):
+            continue
+        chunks.append(ch)
+        sources.append({"chunk_id": ch.id, "source_id": src.id, "filename": src.filename,
+                        "source_type": src.source_type, "reference": ch.source_ref,
+                        "timestamp_start": ch.start_seconds, "timestamp_end": ch.end_seconds,
+                        "excerpt": ch.text})
+    return grounded_answer(body.question, chunks, sources, response_language=body.response_language)
+
+
+@app.get("/api/sources/{source_id}/passages")
+def source_passages(source_id: int, reference: str, db: Session = Depends(staff)):
+    if not db.get(Source, source_id):
+        raise HTTPException(404, "Source not found.")
+    rows = (db.query(KnowledgeChunk).filter_by(source_id=source_id, source_ref=reference)
+            .order_by(KnowledgeChunk.id))
+    return [{"chunk_id": row.id, "text": row.text, "reference": row.source_ref,
+             "start": row.start_seconds, "end": row.end_seconds}
+            for row in rows if not row.source_ref.lower().startswith("visual frame ·")]
+
 
 @app.post("/api/procedures/draft/{source_id}")
 def create_draft(
     source_id: int,
     language: Literal["en", "ja"] = "en",
     db: Session = Depends(staff),
+    first_page: int | None = None,
+    last_page: int | None = None,
 ):
     source=db.get(Source,source_id)
     if not source: raise HTTPException(404,"Source not found.")
     logger.info("SOP draft requested: source_id=%s source_type=%s language=%s", source.id, source.source_type, language)
+    selected_pages = first_page is not None or last_page is not None
+    if selected_pages and (source.source_type != "document" or not first_page or not last_page
+                           or not 1 <= first_page <= last_page):
+        raise HTTPException(422, "Choose a valid first and last PDF page.")
     if source.source_type == "video":
         return _create_video_sop_draft(source, language, db)
-    excerpts = load_source_excerpts(db, source_id)
-    excerpts = [excerpt for excerpt in excerpts if not (excerpt.get("source_ref") or "").startswith("visual frame ·")]
+    try:
+        excerpts = load_source_excerpts(db, source_id, first_page, last_page)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     if not excerpts:
-        raise HTTPException(422, "This source has no usable indexed transcript, document, visual observation, or expert-confirmed evidence. No SOP was created.")
+        raise HTTPException(422, "No readable text in the selected PDF pages. Check the page range and text extraction.")
     if any(excerpt["source_id"] != source.id for excerpt in excerpts):
         logger.error("Source isolation failure while drafting: selected_source_id=%s", source.id)
         raise HTTPException(500,"Source evidence could not be isolated safely. No SOP was created.")
     try:
-        data = draft_procedure(source.filename, excerpts, output_language=language, document_source=True)
+        data = draft_procedure(source.filename, excerpts, output_language=language, document_source=True,
+                               diagnostic_source_id=source.id, force_consistency_check=True)
+    except LocalModelError as exc:
+        raise HTTPException(502, str(exc)) from exc
     except ValueError as exc:
         logger.warning("SOP draft refused: source_id=%s type=%s", source.id, type(exc).__name__)
         raise HTTPException(422, str(exc)) from exc
+    if selected_pages:
+        scope = (f"対象範囲は{first_page}～{last_page}ページです。前後の手順と注意事項を確認してください。" if language == "ja"
+                 else f"Draft scope covers pages {first_page}–{last_page}. Check prerequisites and warnings outside this range.")
+        data["warnings"] = [*data.get("warnings", []), scope]
     if data.get("evidence_quality") == "limited":
         limited_note = "LIMITED DRAFT: " + (data.get("validation_explanation") or "Only some actions are supported; expert review must fill evidence gaps.")
         data["warnings"] = [*data.get("warnings", []), limited_note]

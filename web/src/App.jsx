@@ -1,9 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Answer, StepPassage, DraftControls } from './Evidence.jsx';
+import { askPayload, draftPath } from './evidence.js';
 import TrainingHistory from './TrainingHistory.jsx';
 import { answers, correctAnswer, progressPayload } from './training.js';
 import {
   Activity, ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, BrainCircuit,
-  Check, CheckCircle2, ChevronDown, CircleHelp, ClipboardCheck, Clock3,
+  Check, CheckCircle2, CircleHelp, ClipboardCheck, Clock3,
   FileText, Gauge, LayoutDashboard, Menu, Play, Plus, Search, ShieldAlert,
   ShieldCheck, Smartphone, Upload, Video, X, XCircle, Wrench
 } from 'lucide-react';
@@ -12,6 +14,7 @@ import { API, request } from './client.js';
 import { Access, Account } from './Access.jsx';
 import { UserRound } from 'lucide-react';
 const AR_URL = import.meta.env.VITE_AR_URL || 'http://localhost:8080/ar/';
+const shortNav = { knowledge: 'Sources', ask: 'Ask', review: 'Review', discovery: 'Video', training: 'Training' };
 const NAV = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'knowledge', label: 'Knowledge sources', icon: Upload },
@@ -67,6 +70,7 @@ function Workspace({ user, onUser }) {
   const [selected, setSelected] = useState(null);
   const [edit, setEdit] = useState(null);
   const [language, setLanguage] = useState('en');
+  const [askSource, setAskSource] = useState('');
   const [sourceType, setSourceType] = useState('all');
   const [procedureFilter, setProcedureFilter] = useState('all');
   const [search, setSearch] = useState('');
@@ -109,7 +113,7 @@ function Workspace({ user, onUser }) {
     setEdit(procedureEditor(procedure));
   };
   const createDraft = (sourceId, options = {}) => act(async () => {
-    const result = await request(`/api/procedures/draft/${sourceId}?language=${language}`, { method: 'POST' });
+    const result = await request(draftPath(sourceId, language, options.pages), { method: 'POST' });
     options.onCreated?.(result);
     if (options.open !== false) { chooseProcedure(result); setTab('review'); }
     const limited = (result.warnings || []).some((warning) => displayValue(warning).startsWith('LIMITED DRAFT:'));
@@ -129,12 +133,13 @@ function Workspace({ user, onUser }) {
   });
   const ask = (event) => {
     event?.preventDefault();
+    setAnswer(null);
     return act(async () => {
       const result = await request('/api/ask', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question, source_type: sourceType === 'all' ? null : sourceType, response_language: language }),
+        body: JSON.stringify(askPayload(question, sourceType, askSource, language)),
       });
-      setAnswer(result);
+      setAnswer({ ...result, language });
     });
   };
   const saveProcedure = () => act(async () => {
@@ -183,7 +188,7 @@ function Workspace({ user, onUser }) {
       <div className="side-caption">WORKSPACE</div>
       <nav className="side-nav" aria-label="Main navigation">
         {NAV.filter(({ id }) => !learner || ['training', 'account'].includes(id)).map(({ id, label, icon: Icon }) => <button key={id} aria-label={label} className={`nav-link ${tab === id || (tab === 'trainingdetail' && id === 'training') ? 'active' : ''}`} onClick={() => setTab(id)}>
-          <Icon size={17} strokeWidth={1.8}/><span>{label}</span>{id === 'review' && drafts.length > 0 && <em>{drafts.length}</em>}
+          <Icon size={17} strokeWidth={1.8}/><span className="nav-full">{label}</span><span className="nav-short">{shortNav[id] || label}</span>{id === 'review' && drafts.length > 0 && <em>{drafts.length}</em>}
         </button>)}
       </nav>
       <div className="sidebar-bottom">
@@ -198,7 +203,7 @@ function Workspace({ user, onUser }) {
         <div className="mobile-brand"><span className="brand-mark"><span/><span/><span/></span><strong>SkillBridge</strong></div>
         <div className="crumb"><span>WORKSPACE</span><b>/</b><span>{page[1]}</span></div>
         <div className="top-actions">
-          <label className="language-select"><span>Language</span><select value={language} onChange={(event) => setLanguage(event.target.value)} aria-label="Interface and response language"><option value="en">EN</option><option value="ja">日本語</option></select></label>
+          <label className="language-select"><span>Language</span><select value={language} disabled={busy} onChange={(event) => { setLanguage(event.target.value); setAnswer(null); }} aria-label="Answer and draft language"><option value="en">EN</option><option value="ja">日本語</option></select></label>
           <span className="connection"><i className={error && errorKind === 'connectivity' ? 'offline' : ''}/>{error && errorKind === 'connectivity' ? 'Offline' : 'Connected'}</span>
           <button className="icon-button" onClick={refresh} aria-label="Refresh data" title="Refresh data"><Activity size={17}/></button>
         </div>
@@ -215,7 +220,7 @@ function Workspace({ user, onUser }) {
 
         {tab === 'overview' && <Overview sources={sources} procedures={procedures} approved={approved} progress={progress} onRefresh={refresh} loading={loading} onNavigate={setTab} onChoose={chooseProcedure}/>}
         {tab === 'knowledge' && <Knowledge sources={sources} busy={busy} loading={loading} onUpload={upload} onDraft={createDraft} transcript={transcriptDiagnostic}/>}
-        {tab === 'ask' && <Assistant question={question} setQuestion={setQuestion} answer={answer} sourceType={sourceType} setSourceType={setSourceType} language={language} setLanguage={setLanguage} busy={busy} sourcesCount={sources.length} onAsk={ask}/>}
+        {tab === 'ask' && <Assistant question={question} setQuestion={setQuestion} answer={answer} sourceType={sourceType} setSourceType={setSourceType} language={language} setLanguage={setLanguage} busy={busy} sources={sources} sourceId={askSource} setSourceId={setAskSource} clear={() => setAnswer(null)} onAsk={ask}/>}
         {tab === 'review' && <Review procedures={filteredProcedures} selected={selected} edit={edit} setEdit={setEdit} search={search} setSearch={setSearch} status={procedureFilter} setStatus={setProcedureFilter} busy={busy} onChoose={chooseProcedure} onSave={saveProcedure} onReview={review}/>}
         {tab === 'discovery' && <VideoAnalysisWorkspace sources={sources.filter((source) => source.source_type === 'video')} onDraft={createDraft} externalBusy={busy} onOpenProcedure={(procedure) => { chooseProcedure(procedure); setTab('review'); }}/>}
         {tab === 'account' && <Account user={user} onUser={onUser}/>}
@@ -273,7 +278,7 @@ function Knowledge({ sources, busy, loading, onUpload, onDraft, transcript }) {
     <div className="upload-grid"><UploadCard kind="document" title="PDF manuals" detail="Technical manuals, work instructions, and SOPs" formats="PDF · up to 30 MB" busy={busy} onUpload={onUpload}/><UploadCard kind="video" title="Expert video or audio" detail="Recorded demonstrations and spoken guidance" formats="MP4, MOV, M4V, WEBM, MKV, MP3, WAV, M4A · up to 200 MB" busy={busy} onUpload={onUpload}/></div>
     {transcript && <section className="surface transcript-inspection"><SectionHeading title={`Transcript inspection · ${transcript.filename || 'Video source'}`} detail={`${transcript.segment_count} segments · ${transcript.transcript_characters} characters · ${transcript.detected_language || 'language unknown'}${transcript.language_probability != null ? ` · ${(transcript.language_probability * 100).toFixed(0)}% language confidence` : ''}`}/><p className="transcript-caveat">Language confidence identifies the likely spoken language; it does not verify transcript accuracy or technical terminology.</p>{transcript.warning && <div className="review-callout"><ShieldAlert size={16}/><span>{transcript.warning} Re-upload the source with the correct language or review the transcript before drafting.</span></div>}<div className="transcript-segments">{transcript.segments.map((segment, index) => <p key={index}><span>{segment.source_ref}</span>{segment.text}</p>)}</div></section>}
     <section className="surface source-library"><SectionHeading title="Source library" detail={`${sources.length} indexed ${sources.length === 1 ? 'source' : 'sources'}`}/>
-      {loading ? <SkeletonRows/> : sources.length ? <div className="table-wrap"><table className="data-table"><thead><tr><th>Source</th><th>Type</th><th>Identifier</th><th>Added</th><th/></tr></thead><tbody>{sources.map((source) => <tr key={source.id}><td><span className="table-file">{source.source_type === 'video' ? <Video size={16}/> : <FileText size={16}/>}<strong>{source.filename}</strong></span></td><td><span className="type-label">{source.source_type}</span></td><td className="muted-cell">SRC-{String(source.id).padStart(4, '0')}</td><td className="muted-cell">{source.created_at ? new Date(source.created_at).toLocaleDateString() : '—'}</td><td><button className="button button-outline button-small" disabled={busy} onClick={() => onDraft(source.id)}><Plus size={14}/> Draft SOP</button></td></tr>)}</tbody></table></div> : <EmptyState title="Your source library is empty" text="Choose a PDF or recording above. Processing status will be shown after the API confirms indexing."/>}
+      {loading ? <SkeletonRows/> : sources.length ? <div className="table-wrap"><table className="data-table"><thead><tr><th>Source</th><th>Type</th><th>Identifier</th><th>Added</th><th/></tr></thead><tbody>{sources.map((source) => <tr key={source.id}><td><span className="table-file">{source.source_type === 'video' ? <Video size={16}/> : <FileText size={16}/>}<strong>{source.filename}</strong></span></td><td><span className="type-label">{source.source_type}</span></td><td className="muted-cell">SRC-{String(source.id).padStart(4, '0')}</td><td className="muted-cell">{source.created_at ? new Date(source.created_at).toLocaleDateString() : '—'}</td><td><DraftControls source={source} busy={busy} onDraft={onDraft}/></td></tr>)}</tbody></table></div> : <EmptyState title="Your source library is empty" text="Choose a PDF or recording above. Processing status will be shown after the API confirms indexing."/>}
     </section>
   </>;
 }
@@ -383,18 +388,43 @@ function UploadCard({ kind, title, detail, formats, busy, onUpload }) {
   </section>;
 }
 
-function Assistant({ question, setQuestion, answer, sourceType, setSourceType, language, setLanguage, busy, sourcesCount, onAsk }) {
-  const [expanded, setExpanded] = useState({});
+function Assistant({ question, setQuestion, answer, sourceType, setSourceType, language, setLanguage, busy, sources, sourceId, setSourceId, clear, onAsk }) {
+  const choices = sources.filter(item => sourceType === 'all' || item.source_type === sourceType);
+  const change = (update) => (event) => { update(event.target.value); clear(); };
   return <>
-    <PageIntro title="Ask what the indexed material can support." text="Answers are grounded in retrieved passages. Open each reference to inspect the excerpt, page, or video timestamp."/>
+    <PageIntro title="Search manuals and spoken instructions" text="Ask in English or Japanese. Choose a file to focus the answer, then open the cited text to check it."/>
     <form className="assistant-composer surface" onSubmit={onAsk}>
-      <label className="form-control question-control"><span>YOUR QUESTION</span><textarea rows="4" value={question} onChange={(event) => setQuestion(event.target.value)} maxLength={1000} placeholder="Ask about an inspection, setup sequence, or documented precaution…"/><small>{question.length}/1000</small></label>
-      <div className="composer-bottom"><div className="filters"><label className="form-control compact-control"><span>SOURCE TYPE</span><select value={sourceType} onChange={(event) => setSourceType(event.target.value)}><option value="all">All indexed sources</option><option value="document">PDF manuals</option><option value="video">Expert recordings</option></select></label><label className="form-control compact-control"><span>RESPONSE LANGUAGE</span><select value={language} onChange={(event) => setLanguage(event.target.value)}><option value="en">English</option><option value="ja">Japanese · 日本語</option></select></label></div><button className="button button-primary" disabled={busy || question.trim().length < 3 || sourcesCount === 0}>{busy ? <><span className="spinner"/> Searching…</> : <><Search size={16}/> Search knowledge</>}</button></div>
-      {sourcesCount === 0 && <p className="inline-hint"><FileText size={14}/> Index a source before searching the knowledge base.</p>}
+      <label className="form-control question-control"><span>YOUR QUESTION</span>
+        <textarea rows="4" value={question} disabled={busy} onChange={change(setQuestion)} maxLength={1000}
+          placeholder="Ask about an inspection, setup sequence, or documented precaution…"/>
+        <small>{question.length}/1000</small>
+      </label>
+      <div className="composer-bottom">
+        <div className="filters">
+          <label className="form-control compact-control"><span>SOURCE TYPE</span>
+            <select value={sourceType} disabled={busy} onChange={change(value => { setSourceType(value); setSourceId(''); })}>
+              <option value="all">All sources</option><option value="document">PDF manuals</option><option value="video">Transcripts</option>
+            </select>
+          </label>
+          <label className="form-control compact-control"><span>SOURCE FILE</span>
+            <select value={sourceId} disabled={busy || !choices.length} onChange={change(setSourceId)}>
+              <option value="">All matching files</option>
+              {choices.map(s => <option key={s.id} value={s.id}>#{s.id} · {s.filename}</option>)}
+            </select>
+          </label>
+          <label className="form-control compact-control"><span>RESPONSE LANGUAGE</span>
+            <select value={language} disabled={busy} onChange={change(setLanguage)}>
+              <option value="en">English</option><option value="ja">Japanese · 日本語</option>
+            </select>
+          </label>
+        </div>
+        <button className="button button-primary" disabled={busy || question.trim().length < 3 || !choices.length}>
+          {busy ? <><span className="spinner"/> Checking evidence…</> : <><Search size={16}/> Search knowledge</>}
+        </button>
+      </div>
+      {!choices.length && <p className="inline-hint">No matching sources. Change the filter or upload material.</p>}
     </form>
-    {answer && <section className="answer-workspace surface"><div className="answer-head"><div><span className="overline">RETRIEVAL RESULT</span><h2>Grounded response</h2></div><span className={`grounded-flag ${answer.grounded ? 'yes' : ''}`}><i/>{answer.grounded ? 'Source material retrieved' : 'No source material found'}</span></div><div className="answer-body">{answer.answer}</div>
-      <div className="reference-area"><SectionHeading title={`Source references (${answer.sources?.length || 0})`} detail="Evidence used to prepare this response"/>{answer.sources?.length ? <div className="reference-list">{answer.sources.map((source, index) => <article className="reference-item" key={`${source.chunk_id || index}`}><div className="reference-head"><span className="reference-number">{String(index + 1).padStart(2, '0')}</span><div className="row-content"><strong>{source.filename}</strong><small>{source.source_type?.toUpperCase()} <i>·</i> {source.reference}{source.timestamp_start != null && <i> · {clock(source.timestamp_start)}{source.timestamp_end != null ? `–${clock(source.timestamp_end)}` : ''}</i>}</small></div><button className="icon-button small-icon" aria-expanded={!!expanded[index]} onClick={() => setExpanded((value) => ({ ...value, [index]: !value[index] }))}>{expanded[index] ? <X size={15}/> : <ChevronDown size={15}/>}</button></div>{expanded[index] && <p className="excerpt">{source.excerpt}</p>}</article>)}</div> : <EmptyState title="No supporting passages returned" text="Try another source type or upload material that covers this question."/>}</div>
-    </section>}
+    {answer && <Answer result={answer}/>}
   </>;
 }
 
@@ -418,7 +448,9 @@ function Review({ procedures, selected, edit, setEdit, search, setSearch, status
       <label className="form-control"><span>DESCRIPTION</span><textarea rows="3" value={edit.description} onChange={(event) => setEdit({ ...edit, description: event.target.value })}/></label>
       <div className="editor-columns"><label className="form-control"><span>REQUIRED TOOLS <i>· one per line</i></span><textarea rows="4" value={edit.toolsText} onChange={(event) => setEdit({ ...edit, toolsText: event.target.value })} placeholder="Verify tools against the source"/></label><label className="form-control"><span>SAFETY NOTES <i>· one per line</i></span><textarea rows="4" value={edit.warningsText} onChange={(event) => setEdit({ ...edit, warningsText: event.target.value })} placeholder="Confirm warnings with an expert"/></label></div>
       <div className="steps-editor-heading"><div><h3>Procedure steps</h3><p>Source references stay attached to their step when you edit.</p></div><button className="button button-outline button-small" onClick={() => setEdit((state) => ({ ...state, steps: [...state.steps, { instruction: '', timestamp: null, source_ref: null }] }))}><Plus size={14}/> Add step</button></div>
-      <div className="steps-editor">{edit.steps.map((step, index) => <div className="edit-step" key={`${selected.id}-${index}`}><span className="step-index">{String(index + 1).padStart(2, '0')}</span><div className="step-edit-fields"><label className="sr-only" htmlFor={`step-${index}`}>Step {index + 1} instruction</label><textarea id={`step-${index}`} rows="2" value={step.instruction || ''} onChange={(event) => updateStep(index, 'instruction', event.target.value)} placeholder="Enter the reviewed instruction"/><div className="step-source-fields"><label>Source reference<input value={step.source_ref || ''} onChange={(event) => updateStep(index, 'source_ref', event.target.value || null)} placeholder="Manual page or video reference"/></label><label>Timestamp<input value={step.timestamp || ''} onChange={(event) => updateStep(index, 'timestamp', event.target.value || null)} placeholder="e.g. 01:24"/></label></div><label className="evidence-kind">Evidence classification<select value={step.evidence_type || 'verification_required'} onChange={(event) => updateStep(index, 'evidence_type', event.target.value)}><option value="source_supported">Source supported</option><option value="visual_observation">Visual observation</option><option value="expert_confirmed">Expert confirmed</option><option value="approved_sop_reference">Approved SOP reference</option><option value="ai_inferred">AI inferred</option><option value="verification_required">Verification required</option></select></label></div><button className="icon-button remove-step" aria-label={`Remove step ${index + 1}`} onClick={() => setEdit((state) => ({ ...state, steps: state.steps.filter((_, stepIndex) => stepIndex !== index) }))}><X size={15}/></button></div>)}{edit.steps.length === 0 && <p className="no-steps">Add a step after checking the source material.</p>}</div>
+      <div className="steps-editor">{edit.steps.map((step, index) => <div className="edit-step" key={`${selected.id}-${index}`}><span className="step-index">{String(index + 1).padStart(2, '0')}</span><div className="step-edit-fields"><label className="sr-only" htmlFor={`step-${index}`}>Step {index + 1} instruction</label><textarea id={`step-${index}`} rows="2" value={step.instruction || ''} onChange={(event) => updateStep(index, 'instruction', event.target.value)} placeholder="Enter the reviewed instruction"/><div className="step-source-fields"><label>Source reference<input value={step.source_ref || ''} onChange={(event) => updateStep(index, 'source_ref', event.target.value || null)} placeholder="Manual page or video reference"/></label><label>Timestamp<input value={step.timestamp || ''} onChange={(event) => updateStep(index, 'timestamp', event.target.value || null)} placeholder="e.g. 01:24"/></label></div><label className="evidence-kind">Evidence classification<select value={step.evidence_type || 'verification_required'} onChange={(event) => updateStep(index, 'evidence_type', event.target.value)}><option value="source_supported">Source supported</option><option value="visual_observation">Visual observation</option><option value="expert_confirmed">Expert confirmed</option><option value="approved_sop_reference">Approved SOP reference</option><option value="ai_inferred">AI inferred</option><option value="verification_required">Verification required</option></select></label>
+        <StepPassage key={JSON.stringify([selected.source_id, step.source_ref])} sourceId={selected.source_id} reference={step.source_ref}/>
+      </div><button className="icon-button remove-step" aria-label={`Remove step ${index + 1}`} onClick={() => setEdit((state) => ({ ...state, steps: state.steps.filter((_, stepIndex) => stepIndex !== index) }))}><X size={15}/></button></div>)}{edit.steps.length === 0 && <p className="no-steps">Add a step after checking the source material.</p>}</div>
       {dirty && <p role="status" className="review-hint">Save your edits before approving or rejecting this procedure.</p>}
       <div className="editor-actions"><button className="button button-outline" onClick={onSave} disabled={busy || !dirty || !edit.title.trim()}>{busy ? <span className="spinner"/> : <Check size={15}/>} Save changes</button><span className="action-spacer"/>{selected.status !== 'approved' && <button className="button button-danger-outline" onClick={() => changeReview('reject')} disabled={busy || dirty}><XCircle size={15}/> Reject</button>}<button className="button button-primary" onClick={() => changeReview('approve')} disabled={busy || dirty || !edit.title.trim() || selected.status === 'approved' || !edit.steps.length || edit.steps.some((step) => !step.instruction?.trim())}><ShieldCheck size={16}/> Approve & publish</button></div>
     </> : <EmptyState icon={ClipboardCheck} title="Select a procedure to review" text="Drafts, approved procedures, and rejected items are listed here."/>}</section></div>

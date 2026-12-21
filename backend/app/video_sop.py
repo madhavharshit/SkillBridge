@@ -23,7 +23,7 @@ from .models import (
 ACTIVE_STATUSES = {"pending", "running", "extracting_frames", "analysing_frames", "aligning_evidence", "indexing"}
 VALID_RUN_STATUSES = {"completed", "partially_completed"}
 PROMPT_VERSION = "source-video-sop-v8-reject-frame-label-steps"
-TRANSCRIPT_ONLY_PROMPT_VERSION = "transcript-only-video-sop-v1"
+TRANSCRIPT_ONLY_PROMPT_VERSION = "transcript-only-video-sop-v2"
 
 
 class VideoSOPEvidenceError(ValueError):

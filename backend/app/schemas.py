@@ -5,8 +5,15 @@ from pydantic import BaseModel, Field, field_validator
 
 class AskRequest(BaseModel):
     question: str = Field(min_length=3, max_length=1000)
-    source_type: str | None = None
+    source_type: Literal["video", "document"] | None = None
+    source_id: int | None = Field(default=None, gt=0)
     response_language: Literal["en", "ja"] = "en"
+
+    @field_validator("question", mode="before")
+    @classmethod
+    def trim_question(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
 
 class ProcedureStep(BaseModel):
     instruction: str
