@@ -8,6 +8,7 @@ It transforms technical manuals and training videos into searchable knowledge, g
 ## Key Features
 
 - **Document RAG:** Upload PDF manuals, retrieve relevant information, and ask questions with source references.
+- **Video analysis and decision notes:** Replay a recording, inspect sampled changes and capture the cues, decisions and exceptions behind an experienced worker’s actions.
 - **Video RAG:** Transcribe training videos, search timestamped transcript segments, and retrieve relevant instructions.
 - **AI-Assisted SOP Generation:** Convert source material into structured procedure drafts containing steps, tools, and warnings.
 - **Expert Review:** Edit, approve, or reject generated procedures before they become available for training.
@@ -128,6 +129,9 @@ PDF text is extracted, divided into chunks, embedded, and indexed in FAISS. User
 ### Video RAG
 Whisper-based transcription extracts spoken content with timestamps. Transcript segments are indexed for semantic retrieval and are the sole evidence for video SOP drafting. A video can be drafted before visual analysis runs. When the transcript lacks actionable instructions, the backend refuses to create a draft. See [the local video analysis guide](backend/MULTIMODAL_VIDEO.md) for the optional visual timeline.
 
+### Video analysis and decision notes
+In **Knowledge sources**, choose **Inspect recording**. Select **Analyze video** for local visual analysis. Choose a timestamp to jump to the recording, or use **Note at playhead** to record an observation and the decision it informed. A silent recording can still be reviewed. Experts and administrators can see note history and consult notes in SOP review. Notes stay separate from the generated draft and the approved training library.
+
 ### SOP Review
 Generated procedures are stored as drafts. Reviewers can edit procedure details, tools, warnings, and steps before approving or rejecting them. Only approved procedures are exposed through the training library.
 
@@ -143,7 +147,7 @@ For the local pilot choose **Create organization** on first use. In production t
 | Access | Trainee | Expert | Administrator |
 | --- | --- | --- | --- |
 | Approved library, personal progress and AR | Yes | Yes | Yes |
-| Upload, ask, analyze and draft | — | Yes | Yes |
+| Upload, ask, analyze, record decision notes and draft | — | Yes | Yes |
 | Edit, approve, reject, see review history and team training records | — | Yes | Yes |
 | Rename the organization, invite people and manage access | — | — | Yes |
 

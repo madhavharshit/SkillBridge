@@ -251,3 +251,96 @@ class OrganizationTests(unittest.TestCase):
             db.commit()
             self.assertEqual(proc.updated_at, revision)
             self.assertIn(source.id, [s["id"] for s in self.admin.get("/api/sources").json()])
+
+    def test_staff_capture_and_review_a_decision_without_creating_a_procedure(self):
+        from app.models import (Member, KnowledgeChunk, VideoFrame, VideoCandidate,
+                                VideoPipelineRun, VideoActionWindow)
+        from app.video_sop import assemble_transcript_sop_evidence
+        expert, expert_id = self.join("specialist", "expert")
+        trainee, _ = self.join("worker")
+        outsider = self.client()
+        outsider.post("/api/auth/register", json=dict(self.credentials, name="Other", organization=secrets.token_hex(6)))
+        with SessionLocal() as db:
+            org = db.info["org_id"] = db.get(Member, expert_id).org_id
+            a, b = [Source(filename="same.mp4", source_type="video", file_path="/unused") for _ in range(2)]
+            db.add_all([a, b])
+            db.flush()
+            segment = KnowledgeChunk(source_id=a.id, source_ref="same.mp4 · 00:02",
+                                     start_seconds=2, end_seconds=5, text="Check the label.")
+            run = VideoPipelineRun(source_id=a.id, input_sha256="a"*64, config_sha256="b"*64,
+                                   strategy_version="test")
+            frame = VideoFrame(source_id=a.id, frame_number=1, frame_path="/unused", timestamp_seconds=2.75)
+            db.add_all([run, frame, segment])
+            db.flush()
+            window = VideoActionWindow(source_id=a.id, run_id=run.id, timestamp_start=1, timestamp_end=4)
+            db.add_all([window, VideoCandidate(source_id=a.id, run_id=run.id, frame_id=frame.id, timestamp_seconds=2.7)])
+            db.commit()
+            sid, other, rid, fid, wid, cid = a.id, b.id, run.id, frame.id, window.id, segment.id
+            before = assemble_transcript_sop_evidence(db, a)["evidence_sha256"]
+
+        base = f"/api/sources/{sid}/decision-notes"
+        fields = dict(observed_cue="印刷が薄い", decision="確認します")
+        body = dict(fields, kind="frame", evidence_id=fid, run_id=rid)
+        for client, expected in [(trainee, 403), (self.client(), 401), (outsider, 404)]:
+            self.assertEqual(client.get(base).status_code, expected)
+            self.assertEqual(client.post(base, json=body).status_code, expected)
+        self.assertEqual(expert.post(base, json=dict(body, decision="  ")).status_code, 422)
+        self.assertEqual(expert.post(base, json=dict(body, timestamp_seconds=1)).status_code, 422)
+        foreign = f"/api/sources/{other}/decision-notes"
+        self.assertEqual(expert.post(foreign, json=body).status_code, 409)
+        speech = dict(fields, kind="transcript", evidence_id=cid)
+        self.assertEqual(expert.post(foreign, json=speech).status_code, 422)
+        self.assertEqual(expert.post(base, json=speech).json()["timestamp_seconds"], 2)
+        self.assertEqual(expert.post(base, json=dict(body, kind="window", evidence_id=wid)).json()["timestamp_seconds"], 1)
+        saved = expert.post(base, json=body)
+        self.assertEqual(saved.status_code, 201)
+        note = saved.json()
+        self.assertEqual(note["timestamp_seconds"], 2.75)
+        self.assertEqual(note["history"][0]["member_id"], expert_id)
+        self.assertEqual(note["history"][0]["run_id"], rid)
+        path = base + "/" + str(note["id"])
+        review = dict(operation="review", version=1)
+        self.assertEqual(outsider.put(path, json=review).status_code, 404)
+        self.assertEqual(self.admin.put(path, json=review).json()["status"], "expert_reviewed")
+        self.assertEqual(expert.put(path, json=review).status_code, 409)
+        self.assertEqual(expert.put("/api/decision-knowledge/" + str(note["id"]), json=fields).status_code, 409)
+        revised = expert.put(path, json=dict(operation="edit", version=2, text=dict(fields, decision="再確認"))).json()
+        self.assertEqual(revised["history"][-1]["previous"]["decision"], fields["decision"])
+        self.assertEqual(revised["status"], "expert_unverified")
+        with SessionLocal() as db:
+            db.info["org_id"] = org
+            db.add(VideoPipelineRun(source_id=sid, input_sha256="a"*64, config_sha256="b"*64,
+                                    strategy_version="test"))
+            db.commit()
+            self.assertEqual(before, assemble_transcript_sop_evidence(db, db.get(Source, sid))["evidence_sha256"])
+        self.assertEqual(expert.post(base, json=body).status_code, 409)
+        self.assertEqual(len(expert.get(base).json()), 3)
+        self.assertEqual(expert.get(foreign).json(), [])
+        self.assertEqual(self.admin.get("/api/procedures").json(), [])
+        self.assertEqual(trainee.get("/api/training/procedures").json(), [])
+
+    def test_silent_video_playback_ranges_and_playhead_bounds(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "clip.mp4"
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+                            "color=c=blue:s=120x90:r=5:d=2", "-c:v", "mpeg4", str(path)], check=True)
+            with patch("app.main.transcribe_video") as transcribe:
+                upload = self.admin.post("/api/videos/upload", files={"file": (path.name, path.read_bytes())}).json()
+            transcribe.assert_not_called()
+            self.assertEqual(upload["transcription"]["status"], "no_audio")
+            sid = upload["source"]["id"]
+            base = f"/api/sources/{sid}"
+            data = self.admin.get(base + "/recording", headers={"Range": "bytes=2-11"})
+            self.assertEqual(data.status_code, 206)
+            self.assertEqual(data.content, path.read_bytes()[2:12])
+            self.assertEqual(data.headers["content-type"], "video/mp4")
+            self.assertIn("no-store", data.headers["cache-control"])
+            self.assertEqual(self.client().get(base + "/recording").status_code, 401)
+            self.assertEqual(self.join("learner")[0].get(base + "/recording").status_code, 403)
+            note = dict(kind="recording", timestamp_seconds=0.8, observed_cue="Blue screen", decision="Skip")
+            self.assertEqual(self.admin.post(base + "/decision-notes", json=note).status_code, 201)
+            for stamp in (-1, 12):
+                self.assertEqual(self.admin.post(base + "/decision-notes",
+                                 json=dict(note, timestamp_seconds=stamp)).status_code, 422)
+            self.assertEqual(self.admin.post(f"/api/procedures/draft/{sid}").status_code, 422)

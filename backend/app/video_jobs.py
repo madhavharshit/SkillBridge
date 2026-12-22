@@ -14,7 +14,7 @@ from . import config
 from .config import STORAGE_DIR, VISION_MODEL
 from .db import SessionLocal
 from .frame_extraction import extract_frames_at
-from .contact_sheets import create_contact_sheet
+from .contact_sheets import create_contact_sheet, uniform_frame, screening_pixels, compare_samples
 from .models import (Source, VideoAnalysis, VideoFrame, VideoPipelineRun, VideoCandidate,
                      VideoActionWindow, SOPComparison, KnowledgeChunk)
 from .video_candidates import (probe_video, scan_motion, build_candidates, build_windows,
@@ -86,7 +86,7 @@ def _configuration():
             "VIDEO_FRAME_MAX_DIMENSION", "VIDEO_DETAIL_FPS", "VIDEO_DETAIL_FRAME_BUDGET", "VIDEO_CONTACT_CANDIDATE_LIMIT",
             "VIDEO_CONTACT_SHEET_SIZE", "VIDEO_DETAIL_COVERAGE_INTERVAL_SECONDS",
             "VIDEO_VISION_BATCH_SIZE", "VIDEO_STRATEGY_VERSION", "VIDEO_PROMPT_VERSION")
-    return {key: getattr(config, key) for key in keys}
+    return {"planner": 6, **{key: getattr(config, key) for key in keys}}
 
 
 def _sop_fingerprint(db) -> str:
@@ -127,24 +127,12 @@ def _candidate_objects(db, run_id: int):
     return db.query(VideoCandidate).filter_by(run_id=run_id).order_by(VideoCandidate.timestamp_seconds).all()
 
 
-def _frame_at_timestamp(db, source_id: int, run_id: int, timestamp: float):
-    candidate = (db.query(VideoCandidate).filter_by(run_id=run_id, source_id=source_id)
-                 .filter(VideoCandidate.frame_id.is_not(None))
-                 .order_by(VideoCandidate.timestamp_seconds).all())
-    for item in candidate:
-        if abs(item.timestamp_seconds - timestamp) <= 0.02:
-            frame = db.get(VideoFrame, item.frame_id)
-            if frame and Path(frame.frame_path).is_file():
-                return frame
-    return None
-
-
 def _ensure_frame_rows(db, source, run, rows: list[VideoCandidate], directory: Path) -> dict[int, VideoFrame]:
     missing = []
     output = {}
     for row in rows:
         frame = db.get(VideoFrame, row.frame_id) if row.frame_id else None
-        if frame and Path(frame.frame_path).is_file():
+        if frame and frame.source_id == source.id and Path(frame.frame_path).is_file():
             output[row.id] = frame
         else:
             missing.append(row)
@@ -154,26 +142,55 @@ def _ensure_frame_rows(db, source, run, rows: list[VideoCandidate], directory: P
         by_request = {round(item["requested_timestamp_seconds"], 2): item for item in extracted}
         metadata = json.loads(run.metadata_json or "{}")
         source_fps = float(metadata.get("frame_rate") or 0)
+        # Different seeks (especially near the end of low-FPS clips) can
+        # decode the same presentation time. Share the run's original frame.
+        decoded = {f.timestamp_seconds: f for f in db.query(VideoFrame)
+                   .join(VideoCandidate, VideoCandidate.frame_id == VideoFrame.id)
+                   .filter(VideoCandidate.run_id == run.id, VideoFrame.source_id == source.id)
+                   if Path(f.frame_path).is_file()}
         for row in missing:
             item = by_request[round(row.timestamp_seconds, 2)]
+            if item["timestamp_seconds"] in decoded:
+                frame = decoded[item["timestamp_seconds"]]
+                row.frame_id, output[row.id] = frame.id, frame
+                continue
             frame = VideoFrame(source_id=source.id, timestamp_seconds=item["timestamp_seconds"],
-                               frame_number=int(round(row.timestamp_seconds * source_fps)) if source_fps > 0 else 0,
+                               frame_number=int(round(item["timestamp_seconds"] * source_fps)) if source_fps > 0 else 0,
                                frame_path=item["frame_path"], analysis_status="pending")
             db.add(frame)
             db.flush()
             row.frame_id = frame.id
+            decoded[frame.timestamp_seconds] = frame
             output[row.id] = frame
         db.commit()
     return output
 
 
+def _record_batch(window, frames, result):
+    """Rebuild chronological summaries when a missing batch is filled in later."""
+    data = json.loads(window.summary or "{}")
+    batches = data.setdefault("batches", [])
+    batches.append({"timestamps": [f.timestamp_seconds for f in frames], "frame_ids": [f.id for f in frames],
+                    "sequence_summary": result.get("sequence_summary", ""),
+                    "visible_changes": result.get("visible_changes", []),
+                    "uncertainties": result.get("uncertainties", [])})
+    batches.sort(key=lambda batch: batch["timestamps"][0])
+    data["sequence_summaries"] = [b["sequence_summary"] for b in batches if b["sequence_summary"]]
+    data["sequence_summary"] = " ".join(data["sequence_summaries"])
+    for key in ("visible_changes", "uncertainties", "frame_ids", "timestamps"):
+        data[key] = list(dict.fromkeys(v for batch in batches for v in batch[key]))
+    window.summary = json.dumps(data, ensure_ascii=False)
+
+
 def _run(source_id: int, force: bool = False):
     db = SessionLocal()
     started = time.monotonic()
+    run = None
     try:
         source = db.get(Source, source_id)
         if source and source.org_id is not None:
             db.info["org_id"] = source.org_id
+        db.expire_on_commit = False  # worker-owned rows, avoid reloading every candidate per batch
         job = db.query(VideoAnalysis).filter_by(source_id=source_id).one()
         if not source or source.source_type != "video":
             raise ValueError("Selected source is not a video.")
@@ -182,17 +199,14 @@ def _run(source_id: int, force: bool = False):
         config_values = _configuration()
         transcript_hash = hashlib.sha256(json.dumps(transcript, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
         config_hash = hashlib.sha256(json.dumps({"pipeline": config_values, "transcript_sha256": transcript_hash}, sort_keys=True).encode()).hexdigest()
-        run = None if force else (db.query(VideoPipelineRun).filter_by(source_id=source_id, input_sha256=content_hash,
-                                                                        config_sha256=config_hash)
-                                  .order_by(VideoPipelineRun.id.desc()).first())
-        if not run:
+        run = db.query(VideoPipelineRun).filter_by(source_id=source_id).order_by(VideoPipelineRun.id.desc()).first()
+        if force or not run or run.input_sha256 != content_hash or run.config_sha256 != config_hash:
             run = VideoPipelineRun(source_id=source_id, input_sha256=content_hash, config_sha256=config_hash,
                                    strategy_version=config.VIDEO_STRATEGY_VERSION, status="pending", stage="queued")
             db.add(run)
             db.commit()
             db.refresh(run)
-        latest = db.query(VideoPipelineRun).filter_by(source_id=source_id).order_by(VideoPipelineRun.id.desc()).first()
-        if run.status == "completed" and latest and run.id == latest.id and not force:
+        if run.status == "completed" and json.loads(run.metrics_json or "{}").get("sop_fingerprint") == _sop_fingerprint(db):
             job.status, job.progress, job.error, job.model_name = "completed", 100, "", VISION_MODEL
             db.commit()
             return
@@ -201,7 +215,8 @@ def _run(source_id: int, force: bool = False):
         db.commit()
         run_dir = STORAGE_DIR / "frames" / str(source_id) / "runs" / str(run.id)
         frame_dir = run_dir / "frames"
-        warnings = json.loads(run.warnings_json or "[]")
+        warnings = [w for w in json.loads(run.warnings_json or "[]")
+                    if w.startswith(("Contact sheet", "No contact-sheet"))]
         metrics = json.loads(run.metrics_json or "{}")
 
         if not run.metadata_json or run.metadata_json == "{}":
@@ -261,11 +276,13 @@ def _run(source_id: int, force: bool = False):
             db.commit()
             windows = db.query(VideoActionWindow).filter_by(run_id=run.id).order_by(VideoActionWindow.timestamp_start).all()
 
+        # Dense samples from earlier attempts must never enter screening on resume.
+        original = [row for row in candidates if "dense_window_sample" not in json.loads(row.score_components_json)]
         contact_rows_raw = [
             {"id": row.id, "timestamp_seconds": row.timestamp_seconds, "score": row.score,
              "score_components": json.loads(row.score_components_json),
              "priority": any(key != "uniform_baseline" for key in json.loads(row.score_components_json))}
-            for row in candidates
+            for row in original
         ]
         contact_budget = adaptive_contact_budget(duration, contact_rows_raw,
             config.VIDEO_CONTACT_CANDIDATE_LIMIT, config.VIDEO_DETAIL_COVERAGE_INTERVAL_SECONDS)
@@ -276,25 +293,43 @@ def _run(source_id: int, force: bool = False):
         db.commit()
         contact_candidates = [row for row in candidates if row.is_contact_sample]
         contact_frames = _ensure_frame_rows(db, source, run, contact_candidates, frame_dir)
-        for row in contact_candidates:
-            row.screening_status = "pending" if row.screening_status == "pending" else row.screening_status
-        db.commit()
+        contact_candidates = list({row.frame_id: row for row in contact_candidates}.values())
+        uniform = set(metrics.get("uniform_frame_ids", []))
+        pixels = {}
+
+        def check_uniform(frames):
+            for frame in frames:
+                if frame.id in pixels:
+                    continue
+                pixels[frame.id] = screening_pixels(frame.frame_path)
+                if frame.analysis_status != "completed" and uniform_frame(pixels[frame.id]):
+                    uniform.add(frame.id)
+                    frame.analysis_json = json.dumps({
+                        "analysis_mode": "uniform_sample", "source_id": source_id,
+                        "timestamp_seconds": frame.timestamp_seconds,
+                        "description": "Near-uniform image at screening resolution.",
+                        "evidence_type": "screening", "uncertainties": ["No action identifiable in this sample."]})
+                    frame.analysis_status = "completed"
+            metrics["uniform_frame_ids"] = sorted(uniform)
+        check_uniform(contact_frames.values())
         _set_stage(db, job, run, "contact_sheet_screening", 28, metrics)
+        nominations = set(metrics.get("contact_nominations", []))
         contact_selected = []
         for sheet_index in range(0, len(contact_candidates), config.VIDEO_CONTACT_SHEET_SIZE):
             group = contact_candidates[sheet_index:sheet_index + config.VIDEO_CONTACT_SHEET_SIZE]
             if group and all(row.screening_status in {"completed", "fallback"} for row in group):
-                contact_selected.extend(row for row in group if row.selected_for_detail)
+                contact_selected.extend(row for row in group if row.id in nominations)
                 continue
-            sheet_frames = [{"frame_id": row.frame_id, "timestamp_seconds": row.timestamp_seconds,
+            sheet_frames = [{"frame_id": row.frame_id, "timestamp_seconds": contact_frames[row.id].timestamp_seconds,
                              "frame_path": contact_frames[row.id].frame_path} for row in group]
             sheet_path = run_dir / "contact-sheets" / f"sheet-{sheet_index // config.VIDEO_CONTACT_SHEET_SIZE + 1:02d}.jpg"
             try:
                 create_contact_sheet(sheet_frames, str(sheet_path), columns=3)
-                selected = screen_contact_sheet(str(sheet_path), sheet_frames, source_id)
+                selected = (screen_contact_sheet(str(sheet_path), sheet_frames, source_id)
+                            if any(row.frame_id not in uniform for row in group) else [])
                 selected_map = {item["frame_id"]: item for item in selected}
                 for row in group:
-                    answer = selected_map.get(str(row.frame_id))
+                    answer = None if row.frame_id in uniform else selected_map.get(str(row.frame_id))
                     row.screening_status = "completed"
                     row.selected_for_detail = answer is not None
                     if answer:
@@ -312,38 +347,57 @@ def _run(source_id: int, force: bool = False):
                     row.selection_reason = "deterministic motion/transcript/baseline fallback; screening failed: " + type(exc).__name__
                 contact_selected.extend(fallback)
                 warnings.append(f"Contact sheet {sheet_index // config.VIDEO_CONTACT_SHEET_SIZE + 1} used deterministic fallback.")
+            metrics["contact_nominations"] = [row.id for row in contact_selected]
             run.metrics_json = json.dumps(metrics)
             run.warnings_json = json.dumps(warnings)
             job.progress = 28 + int(5 * (sheet_index // config.VIDEO_CONTACT_SHEET_SIZE + 1) /
                                     max(1, (len(contact_candidates) + config.VIDEO_CONTACT_SHEET_SIZE - 1) // config.VIDEO_CONTACT_SHEET_SIZE))
             db.commit()
-        if not contact_selected and candidates:
+        if not contact_selected and candidates and any(r.frame_id not in uniform for r in contact_candidates):
             contact_selected = sorted(contact_candidates or candidates, key=lambda row: row.score, reverse=True)[:min(3, len(candidates))]
             for row in contact_selected:
                 row.selected_for_detail = True
                 row.screening_status = "fallback"
-                row.selection_reason = "deterministic coverage fallback; contact sheet selected no candidates"
-            warnings.append("No contact-sheet candidates were selected; deterministic coverage fallback retained the highest-scoring samples.")
+                row.selection_reason = "Baseline sample retained after screening."
+            warning = "No contact-sheet candidates were selected. Motion and baseline samples were retained."
+            if warning not in warnings:
+                warnings.append(warning)
+            metrics["contact_nominations"] = [row.id for row in contact_selected]
             db.commit()
 
-        selected_contact_times = {round(row.timestamp_seconds, 2) for row in contact_selected}
+        selected_contacts = {row.id for row in contact_selected if row.screening_status == "completed"}
+        # Keep screening nominations separate from the actual processing plan.
+        for row in candidates:
+            row.selected_for_detail = False
         window_dicts = []
         for window in windows:
-            inside = [row for row in candidates
-                      if window.timestamp_start - 0.02 <= row.timestamp_seconds <= window.timestamp_end + 0.02]
+            inside = [row for row in original if window.timestamp_start <= row.timestamp_seconds <= window.timestamp_end]
             reasons = {reason for reason in window.selection_reason.split("; ") if reason}
-            screened_action = any(round(row.timestamp_seconds, 2) in selected_contact_times for row in inside)
-            score = max((row.score for row in inside), default=0.15)
+            screened_action = any(row.id in selected_contacts for row in inside)
+            def relevance(row):
+                return row.score + (0.25 if row.id in selected_contacts else 0)
+            best = max(inside, key=relevance, default=None)
+            score = relevance(best) if best else 0.15
+            anchor = (window.timestamp_start + window.timestamp_end) / 2
+            if best and (score > 0.15 or screened_action):
+                anchor = best.timestamp_seconds
+            alternatives = [row for row in inside if abs(row.timestamp_seconds - anchor) > 1
+                            and ("motion_score" in json.loads(row.score_components_json)
+                                 or row.id in selected_contacts)]
+            second = max(alternatives, key=relevance, default=None)
             window_dicts.append({"start_seconds": window.timestamp_start, "end_seconds": window.timestamp_end,
-                "score": score, "baseline": "uniform_baseline" in reasons,
+                "secondary_anchor": second.timestamp_seconds if second else None,
+                "score": score, "anchor": anchor, "baseline": "uniform_baseline" in reasons,
                 "priority": screened_action or bool(reasons.intersection(
                     {"localized_motion", "scene_boundary", "procedural transcript cue"}))})
         detail_plan = plan_detail_frames(window_dicts, duration, config.VIDEO_DETAIL_FRAME_BUDGET,
-                                         config.VIDEO_DETAIL_COVERAGE_INTERVAL_SECONDS)
+                                         config.VIDEO_DETAIL_COVERAGE_INTERVAL_SECONDS,
+                                         fps=min(config.VIDEO_DETAIL_FPS, metadata.get("frame_rate") or config.VIDEO_DETAIL_FPS))
         selected_indices = set(detail_plan["selected_window_indices"])
         selected_windows = [window for index, window in enumerate(windows) if index in selected_indices]
         dense_by_window = detail_plan["timestamps_by_window"]
-        dense_times = {ts for values in dense_by_window.values() for ts in values}
+        owner = {ts: index for index, values in dense_by_window.items() for ts in values}
+        dense_times = set(owner)
         if not dense_times and candidates:
             dense_times = {candidates[0].timestamp_seconds}
 
@@ -353,8 +407,7 @@ def _run(source_id: int, force: bool = False):
         for ts in sorted(dense_times):
             row = timestamp_candidates.get(round(ts, 2))
             if row is None:
-                window_index = next((index for index, window in enumerate(selected_windows)
-                                     if window.timestamp_start <= ts <= window.timestamp_end), None)
+                window_index = owner.get(ts)
                 window_score = window_dicts[window_index]["score"] if window_index is not None else 0.15
                 row = VideoCandidate(run_id=run.id, source_id=source_id, timestamp_seconds=round(ts, 2), score=window_score,
                     score_components_json=json.dumps({"dense_window_sample": window_score}),
@@ -368,7 +421,26 @@ def _run(source_id: int, force: bool = False):
             detail_rows.append(row)
         db.commit()
         detail_frames = _ensure_frame_rows(db, source, run, detail_rows, frame_dir)
-        detailed_window_ids = {window.id for window in selected_windows}
+        check_uniform(detail_frames.values())
+        unique_frames = {frame.id: frame for frame in detail_frames.values()}
+        metrics["uniform_detail_samples"] = sum(fid in uniform for fid in unique_frames)
+        if metrics["uniform_detail_samples"]:
+            warnings.append("Near-uniform samples were screened locally. No action was inferred from them.")
+        # Preserve the planned association even when windows overlap or the
+        # decoded PTS differs from the requested sample by a frame interval.
+        by_window = {window.id: [] for window in selected_windows}
+        for row in detail_rows:
+            index = owner.get(round(row.timestamp_seconds, 2))
+            if index is not None:
+                group = by_window[windows[index].id]
+                if detail_frames[row.id] not in group:
+                    group.append(detail_frames[row.id])
+        for window in selected_windows:
+            frames = sorted(by_window[window.id], key=lambda f: f.timestamp_seconds)
+            window.frame_ids_json = json.dumps([frame.id for frame in frames])
+            summary = json.loads(window.summary or "{}")
+            summary["sample_changes"] = compare_samples(frames, pixels)
+            window.summary = json.dumps(summary, ensure_ascii=False)
         unresolved_indices = set(detail_plan["unresolved_important_indices"])
         unresolved_windows = [windows[index] for index in sorted(unresolved_indices)]
         for index, window in enumerate(windows):
@@ -383,6 +455,7 @@ def _run(source_id: int, force: bool = False):
                        "within the current frame budget or screening selection.")
             if warning not in warnings:
                 warnings.append(warning)
+        detail_rows = list({row.frame_id: row for row in detail_rows}.values())
         metrics.update({"contact_candidates": len(contact_candidates), "contact_selected": len(contact_selected),
                         "contact_budget_ceiling": config.VIDEO_CONTACT_CANDIDATE_LIMIT,
                         "contact_budget_used": contact_budget,
@@ -390,27 +463,23 @@ def _run(source_id: int, force: bool = False):
                         "detail_frame_budget_used": len(detail_rows),
                         "detail_coverage_interval_seconds": config.VIDEO_DETAIL_COVERAGE_INTERVAL_SECONDS,
                         "detailed_frames_selected": len(detail_rows), "detailed_frames_completed": sum(detail_frames[row.id].analysis_status == "completed" for row in detail_rows),
-                        "detailed_windows_covered": len(detailed_window_ids), "candidate_windows_not_detailed": len(unresolved_windows),
+                        "detailed_windows_planned": len(selected_windows), "detailed_windows_covered": 0, "candidate_windows_not_detailed": len(unresolved_windows),
                         "candidate_windows_screened_out": len(detail_plan["screened_out_indices"]),
-                        "vision_request_target": len(detail_rows)})
+                        "vision_request_target": len(detail_rows) - metrics["uniform_detail_samples"]})
+        run.warnings_json = json.dumps(warnings)
         _set_stage(db, job, run, "detailed_visual_analysis", 40, metrics)
 
-        pending_frames = [detail_frames[row.id] for row in detail_rows if detail_frames[row.id].analysis_status != "completed"]
         groups, group_windows = [], []
-        assigned_frame_ids = set()
+        scheduled = set()
         for window in selected_windows:
-            window_frames = [frame for frame in pending_frames
-                             if frame.id not in assigned_frame_ids and
-                             window.timestamp_start - 0.02 <= frame.timestamp_seconds <= window.timestamp_end + 0.02]
-            for start in range(0, len(window_frames), config.VIDEO_VISION_BATCH_SIZE):
-                group = window_frames[start:start + config.VIDEO_VISION_BATCH_SIZE]
-                groups.append(group)
-                group_windows.append(window)
-                assigned_frame_ids.update(frame.id for frame in group)
-        unassigned = [frame for frame in pending_frames if frame.id not in assigned_frame_ids]
-        for start in range(0, len(unassigned), config.VIDEO_VISION_BATCH_SIZE):
-            groups.append(unassigned[start:start + config.VIDEO_VISION_BATCH_SIZE])
-            group_windows.append(None)
+            ordered = sorted(by_window[window.id], key=lambda f: f.timestamp_seconds)
+            for start in range(0, len(ordered), config.VIDEO_VISION_BATCH_SIZE):
+                batch = ordered[start:start + config.VIDEO_VISION_BATCH_SIZE]
+                pending = [f for f in batch if f.analysis_status != "completed" and f.id not in scheduled]
+                scheduled.update(f.id for f in pending)
+                if pending:
+                    groups.append(pending)
+                    group_windows.append(window)
         failed_frame_ids = set()
         for group_index, group in enumerate(groups):
             context = [{"frame_id": frame.id, "timestamp_seconds": frame.timestamp_seconds, "frame_path": frame.frame_path}
@@ -418,34 +487,34 @@ def _run(source_id: int, force: bool = False):
             logger.info("Vision batch started: source_id=%s batch=%s/%s frame_ids=%s model=%s",
                         source_id, group_index + 1, len(groups), [frame.id for frame in group], VISION_MODEL)
             try:
-                result = analyze_frame_batch(context, source_id)
+                same_pixels = len(group) > 1 and all(np.array_equal(pixels[group[0].id], pixels[f.id])
+                                                      for f in group[1:])
+                if same_pixels:
+                    # A model shown duplicate images may hallucinate a transition.
+                    # Describe each original independently if there is high-resolution detail.
+                    same_image = len({_sha256_file(f.frame_path) for f in group}) == 1
+                    results = [analyze_frame_batch([item], source_id)
+                               for item in (context[:1] if same_image else context)]
+                    result = {"observations": [dict(results[0 if same_image else i]["observations"][0],
+                                                    frame_id=str(frame.id)) for i, frame in enumerate(group)],
+                              "uncertainties": ["Samples match at screening resolution. Check the recording for subtle movement."]}
+                else:
+                    result = analyze_frame_batch(context, source_id)
                 obs_by_id = {int(item["frame_id"]): item for item in result["observations"]}
                 for frame in group:
                     observation = obs_by_id[frame.id]
                     frame.analysis_json = json.dumps({"description": observation["description"],
-                        "uncertainties": observation["uncertainties"], "objects": [], "observable_actions": [],
-                        "machine_states": [], "visible_text": [], "safety_observations": [],
+                        "uncertainties": observation["uncertainties"],
+                        "objects": observation.get("objects", []),
+                        "observable_actions": observation.get("observable_actions", []),
+                        "machine_states": [], "visible_text": observation.get("visible_text", []), "safety_observations": [],
                         "source_id": source_id, "timestamp_seconds": frame.timestamp_seconds,
                         "evidence_type": "direct_visual_observation", "model_name": VISION_MODEL}, ensure_ascii=False)
                     frame.analysis_status = "completed"
                     frame.model_name = VISION_MODEL
                 window = group_windows[group_index]
-                if window:
-                    previous_summary = json.loads(window.summary or "{}") if window.summary else {}
-                    previous_summary.setdefault("sequence_summaries", [])
-                    if result["sequence_summary"]:
-                        previous_summary["sequence_summaries"].append(result["sequence_summary"])
-                    previous_summary["sequence_summary"] = " ".join(previous_summary["sequence_summaries"])
-                    previous_summary["visible_changes"] = list(dict.fromkeys(
-                        previous_summary.get("visible_changes", []) + result["visible_changes"]))
-                    previous_summary["uncertainties"] = list(dict.fromkeys(
-                        previous_summary.get("uncertainties", []) + result["uncertainties"]))
-                    previous_summary["frame_ids"] = sorted(set(previous_summary.get("frame_ids", []) + [frame.id for frame in group]))
-                    previous_summary["timestamps"] = sorted(set(previous_summary.get("timestamps", []) + [frame.timestamp_seconds for frame in group]))
-                    window.summary = json.dumps(previous_summary, ensure_ascii=False)
-                    window.status = "analyzed"
-                metrics["detailed_frames_completed"] = metrics.get("detailed_frames_completed", 0) + len(group)
-                metrics["vision_requests_completed"] = metrics.get("vision_requests_completed", 0) + 1
+                _record_batch(window, group, result)
+                metrics["vision_requests_completed"] = metrics.get("vision_requests_completed", 0) + (len(results) if same_pixels else 1)
                 logger.info("Vision batch completed: source_id=%s batch=%s/%s frames=%s",
                             source_id, group_index + 1, len(groups), len(group))
             except Exception as exc:
@@ -469,57 +538,36 @@ def _run(source_id: int, force: bool = False):
                         frame.analysis_status = "failed"
                         frame.analysis_json = json.dumps({"error": "Frame analysis failed." if config.PRODUCTION else error_text[:500], "evidence_type": "unresolved"})
                         failed_frame_ids.add(frame.id)
-                window = group_windows[group_index]
-                if window:
-                    previous_summary = json.loads(window.summary or "{}") if window.summary else {}
-                    previous_summary["sequence_summary"] = ""
-                    previous_summary["visible_changes"] = []
-                    previous_summary["uncertainties"] = list(dict.fromkeys(previous_summary.get("uncertainties", []) + [
-                        "Batch sequence response failed; individual still frames were analyzed, so motion continuity is not established."]))
-                    previous_summary["frame_ids"] = sorted(set(previous_summary.get("frame_ids", []) + [frame.id for frame in group if frame.analysis_status == "completed"]))
-                    previous_summary["timestamps"] = sorted(set(previous_summary.get("timestamps", []) + [frame.timestamp_seconds for frame in group if frame.analysis_status == "completed"]))
-                    window.summary = json.dumps(previous_summary, ensure_ascii=False)
-                    window.status = "analyzed" if all(frame.analysis_status == "completed" for frame in group) else "partially_analyzed"
+                if fallback_successes:
+                    _record_batch(group_windows[group_index], [f for f in group if f.analysis_status == "completed"],
+                                  {"uncertainties": ["Individual stills only. Motion between samples is unknown."]})
                 metrics["vision_requests_failed"] = metrics.get("vision_requests_failed", 0) + 1
                 metrics["individual_fallback_requests_completed"] = metrics.get("individual_fallback_requests_completed", 0) + fallback_successes
                 metrics["vision_requests_completed"] = metrics.get("vision_requests_completed", 0) + fallback_successes
-                warnings.append(f"Visual batch {group_index + 1} did not return valid structured output; {fallback_successes} frame(s) were retried individually. Sequence continuity is unavailable for this batch.")
+                warnings.append(f"Visual batch at {group[0].timestamp_seconds:.2f}s failed. "
+                                f"{fallback_successes} individual still(s) recovered.")
+            metrics["detailed_frames_completed"] = sum(f.analysis_status == "completed" for f in unique_frames.values())
             job.progress = 40 + int(40 * (group_index + 1) / max(len(groups), 1))
             run.metrics_json, run.warnings_json = json.dumps(metrics), json.dumps(warnings)
             db.commit()
 
-        # Persist candidate visual excerpts for the existing source RAG index, idempotently per timestamp.
+        # Resolve window coverage independently of the number of lower-priority candidates.
         _set_stage(db, job, run, "evidence_alignment", 84, metrics)
         for window in selected_windows:
-            window_frames = [detail_frames[row.id] for row in detail_rows
-                             if window.timestamp_start - 0.02 <= row.timestamp_seconds <= window.timestamp_end + 0.02]
-            window.frame_ids_json = json.dumps([frame.id for frame in window_frames])
+            window_frames = by_window[window.id]
             if window_frames and any(frame.analysis_status != "completed" for frame in window_frames):
                 window.status = "partially_analyzed"
             elif window_frames:
                 window.status = "analyzed"
         failed_window_ids = {window.id for window in selected_windows if window.status == "partially_analyzed"}
-        known_refs = {ref for (ref,) in db.query(KnowledgeChunk.source_ref).filter_by(source_id=source_id).all()}
-        chunk_entries = []
-        for row in detail_rows:
-            frame = detail_frames[row.id]
-            if frame.analysis_status != "completed":
-                continue
-            observation = json.loads(frame.analysis_json or "{}")
-            text = observation.get("description", "")
-            ref = f"visual frame · {frame.timestamp_seconds:.3f}s · F{frame.id} · run {run.id}"
-            if text and ref not in known_refs:
-                chunk_entries.append({"text": f"DIRECT VISUAL OBSERVATION (not a diagnosis or safety verification): {text}",
-                    "source_ref": ref, "start_seconds": int(frame.timestamp_seconds), "end_seconds": int(frame.timestamp_seconds)})
-        if chunk_entries:
-            from .main import make_chunks
-            make_chunks(db, source, chunk_entries)
-
+        # Observations already live on VideoFrame. Do not duplicate them in the
+        # transcript index or make silent-video analysis depend on embeddings.
         _set_stage(db, job, run, "sop_comparison", 90, metrics)
         comparisons = db.query(SOPComparison).filter_by(run_id=run.id).all()
         sop_fingerprint = _sop_fingerprint(db)
         comparison_windows = {item.window_id for item in comparisons}
-        comparisons_valid = (len(comparisons) == len(selected_windows) and
+        comparisons_valid = (not groups and metrics.get("sop_fingerprint") == sop_fingerprint and
+            len(comparisons) == len(selected_windows) and
             comparison_windows == {window.id for window in selected_windows} and
             all(json.loads(item.evidence_json or "{}").get("sop_fingerprint") == sop_fingerprint for item in comparisons))
         if comparisons and not comparisons_valid:
@@ -536,10 +584,18 @@ def _run(source_id: int, force: bool = False):
             for window in selected_windows:
                 summary_obj = json.loads(window.summary or "{}") if window.summary.startswith("{") else {}
                 transcript_items = json.loads(window.transcript_json or "[]")
-                query = " ".join([summary_obj.get("sequence_summary", ""),
-                                   " ".join(summary_obj.get("visible_changes", [])),
-                                   " ".join(item["text"] for item in transcript_items)])[:1000]
-                hits = knowledge_index.search(db, query, top_k=3, source_type="document") if query.strip() else []
+                observations = [json.loads(frame.analysis_json) for frame in by_window[window.id]
+                                if frame.analysis_status == "completed" and frame.id not in uniform]
+                query = " ".join([" ".join(item["text"] for item in transcript_items),
+                                  summary_obj.get("sequence_summary", ""),
+                                  " ".join(summary_obj.get("visible_changes", [])),
+                                  " ".join(row["description"] for row in observations)])[:1000]
+                hits = []
+                if query.strip() and document_sources:
+                    try:
+                        hits = knowledge_index.search(db, query, top_k=3, source_type="document")
+                    except Exception:
+                        warnings.append("Manual comparison unavailable. Inspect the original source separately.")
                 refs = []
                 for chunk in hits:
                     doc = db.get(SourceModel, chunk.source_id)
@@ -567,6 +623,13 @@ def _run(source_id: int, force: bool = False):
                 window.comparison_json = json.dumps({"relationship": relationship, "explanation": explanation, "references": refs}, ensure_ascii=False)
             db.commit()
 
+        warnings = list(dict.fromkeys(warnings))
+        if not any("retrieval was unavailable" in w or "comparison unavailable" in w for w in warnings):
+            metrics["sop_fingerprint"] = sop_fingerprint
+        else:
+            metrics.pop("sop_fingerprint", None)
+        if metrics.get("individual_fallback_requests_completed"):
+            warnings.append("Some samples used individual images only. Check sequence continuity in the recording.")
         metrics.update({"failed_detailed_frames": len(failed_frame_ids),
                         "detailed_frames_completed": sum(detail_frames[row.id].analysis_status == "completed" for row in detail_rows),
                         "detailed_windows_covered": sum(window.status == "analyzed" for window in selected_windows),
@@ -584,8 +647,11 @@ def _run(source_id: int, force: bool = False):
         if unresolved_windows:
             gap_messages.append(f"{len(unresolved_windows)} high-priority candidate window(s) remain outside detailed visual analysis under the configured frame budget.")
         run.error = " ".join(gap_messages)
+        if not metrics["detailed_frames_completed"] or (failed_frame_ids and metrics["detailed_frames_completed"] == metrics["uniform_detail_samples"]):
+            run.status, run.stage = "failed", "detailed_visual_analysis"
+            run.error = "No detailed images could be analyzed. Check the local vision model and resume."
         job.status = run.status
-        job.progress = 95 if has_gaps else 100
+        job.progress = 100 if not has_gaps and run.status == "completed" else 95
         job.error = run.error
         job.model_name = VISION_MODEL
         db.commit()
@@ -594,11 +660,11 @@ def _run(source_id: int, force: bool = False):
     except Exception as exc:
         logger.exception("Video analysis pipeline failed: source_id=%s", source_id)
         try:
+            db.rollback()
             job = db.query(VideoAnalysis).filter_by(source_id=source_id).one_or_none()
             if job:
                 job.status, job.error = "failed", ("Video analysis failed. Check service logs." if config.PRODUCTION else str(exc)[:1000])
-            run = db.query(VideoPipelineRun).filter_by(source_id=source_id).order_by(VideoPipelineRun.id.desc()).first()
-            if run:
+            if run and run.status != "completed":
                 run.status, run.stage, run.error = "failed", run.stage, ("Video analysis failed. Check service logs." if config.PRODUCTION else str(exc)[:1000])
                 metrics = json.loads(run.metrics_json or "{}")
                 metrics["total_elapsed_seconds"] = round(time.monotonic() - started, 2)

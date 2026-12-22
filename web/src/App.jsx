@@ -10,7 +10,8 @@ import {
   ShieldCheck, Smartphone, Upload, Video, X, XCircle, Wrench
 } from 'lucide-react';
 
-import { API, request } from './client.js';
+import { request } from './client.js';
+import { VideoEvidence, ReviewerNotes } from './VideoEvidence.jsx';
 import { Access, Account } from './Access.jsx';
 import { UserRound } from 'lucide-react';
 const AR_URL = import.meta.env.VITE_AR_URL || 'http://localhost:8080/ar/';
@@ -58,6 +59,7 @@ function Workspace({ user, onUser }) {
   const home = learner ? 'training' : 'overview';
   const [tab, setTab] = useState(home);
   const [approved, setApproved] = useState([]);
+  const [videoId, setVideoId] = useState('');
   const [sources, setSources] = useState([]);
   const [procedures, setProcedures] = useState([]);
   const [progress, setProgress] = useState([]);
@@ -128,6 +130,7 @@ function Workspace({ user, onUser }) {
     const result = await request(kind === 'document' ? '/api/documents/upload' : '/api/videos/upload', {
       method: 'POST', body: formData,
     });
+    if (kind === 'video') setVideoId(String(result.source.id));
     if (kind === 'video') setTranscriptDiagnostic({ ...result.transcription, segments: result.transcript || [], filename: result.source?.filename });
     setNotice(`${result.message} ${result.chunks_created} searchable chunks created.`);
   });
@@ -219,10 +222,10 @@ function Workspace({ user, onUser }) {
         {notice && <div className="message message-success" role="status"><CheckCircle2 size={17}/><span>{notice}</span><button aria-label="Dismiss message" onClick={() => setNotice('')}><X size={16}/></button></div>}
 
         {tab === 'overview' && <Overview sources={sources} procedures={procedures} approved={approved} progress={progress} onRefresh={refresh} loading={loading} onNavigate={setTab} onChoose={chooseProcedure}/>}
-        {tab === 'knowledge' && <Knowledge sources={sources} busy={busy} loading={loading} onUpload={upload} onDraft={createDraft} transcript={transcriptDiagnostic}/>}
+        {tab === 'knowledge' && <Knowledge sources={sources} busy={busy} loading={loading} onUpload={upload} onDraft={createDraft} transcript={transcriptDiagnostic} onInspect={id => { setVideoId(String(id)); setTab('discovery'); }}/>}
         {tab === 'ask' && <Assistant question={question} setQuestion={setQuestion} answer={answer} sourceType={sourceType} setSourceType={setSourceType} language={language} setLanguage={setLanguage} busy={busy} sources={sources} sourceId={askSource} setSourceId={setAskSource} clear={() => setAnswer(null)} onAsk={ask}/>}
-        {tab === 'review' && <Review procedures={filteredProcedures} selected={selected} edit={edit} setEdit={setEdit} search={search} setSearch={setSearch} status={procedureFilter} setStatus={setProcedureFilter} busy={busy} onChoose={chooseProcedure} onSave={saveProcedure} onReview={review}/>}
-        {tab === 'discovery' && <VideoAnalysisWorkspace sources={sources.filter((source) => source.source_type === 'video')} onDraft={createDraft} externalBusy={busy} onOpenProcedure={(procedure) => { chooseProcedure(procedure); setTab('review'); }}/>}
+        {tab === 'review' && <Review video={sources.some(s => s.id === selected?.source_id && s.source_type === 'video')} procedures={filteredProcedures} selected={selected} edit={edit} setEdit={setEdit} search={search} setSearch={setSearch} status={procedureFilter} setStatus={setProcedureFilter} busy={busy} onChoose={chooseProcedure} onSave={saveProcedure} onReview={review}/>}
+        {tab === 'discovery' && <VideoAnalysisWorkspace key={videoId} sourceId={videoId} setSourceId={setVideoId} sources={sources.filter((source) => source.source_type === 'video')} onDraft={createDraft} externalBusy={busy} onOpenProcedure={(procedure) => { chooseProcedure(procedure); setTab('review'); }}/>}
         {tab === 'account' && <Account user={user} onUser={onUser}/>}
         {tab === 'training' && learner && <TrainingHistory records={progress} procedures={approved} loading={loading} onRefresh={refresh}/>}
         {tab === 'training' && <TrainingLibrary procedures={approved} loading={loading} search={search} setSearch={setSearch} onOpen={(procedure) => { chooseProcedure(procedure); setTab('trainingdetail'); }}/>}
@@ -272,18 +275,20 @@ function Overview({ sources, procedures, approved, progress, onRefresh, loading,
 function Metric({ label, value, note, icon: Icon, warm }) { return <div className="metric"><div className={`metric-symbol ${warm ? 'warm' : ''}`}><Icon size={17}/></div><span className="metric-label">{label}</span><strong>{value}</strong><small>{note}</small></div>; }
 function SkeletonRows() { return <div className="skeleton-list" aria-label="Loading records"><i/><i/><i/></div>; }
 
-function Knowledge({ sources, busy, loading, onUpload, onDraft, transcript }) {
+function Knowledge({ sources, busy, loading, onUpload, onDraft, transcript, onInspect }) {
   return <>
     <PageIntro title="Bring the source material into one place." text="Index technical documents and expert demonstrations so teams can search, review, and turn them into controlled procedures."/>
     <div className="upload-grid"><UploadCard kind="document" title="PDF manuals" detail="Technical manuals, work instructions, and SOPs" formats="PDF · up to 30 MB" busy={busy} onUpload={onUpload}/><UploadCard kind="video" title="Expert video or audio" detail="Recorded demonstrations and spoken guidance" formats="MP4, MOV, M4V, WEBM, MKV, MP3, WAV, M4A · up to 200 MB" busy={busy} onUpload={onUpload}/></div>
     {transcript && <section className="surface transcript-inspection"><SectionHeading title={`Transcript inspection · ${transcript.filename || 'Video source'}`} detail={`${transcript.segment_count} segments · ${transcript.transcript_characters} characters · ${transcript.detected_language || 'language unknown'}${transcript.language_probability != null ? ` · ${(transcript.language_probability * 100).toFixed(0)}% language confidence` : ''}`}/><p className="transcript-caveat">Language confidence identifies the likely spoken language; it does not verify transcript accuracy or technical terminology.</p>{transcript.warning && <div className="review-callout"><ShieldAlert size={16}/><span>{transcript.warning} Re-upload the source with the correct language or review the transcript before drafting.</span></div>}<div className="transcript-segments">{transcript.segments.map((segment, index) => <p key={index}><span>{segment.source_ref}</span>{segment.text}</p>)}</div></section>}
     <section className="surface source-library"><SectionHeading title="Source library" detail={`${sources.length} indexed ${sources.length === 1 ? 'source' : 'sources'}`}/>
-      {loading ? <SkeletonRows/> : sources.length ? <div className="table-wrap"><table className="data-table"><thead><tr><th>Source</th><th>Type</th><th>Identifier</th><th>Added</th><th/></tr></thead><tbody>{sources.map((source) => <tr key={source.id}><td><span className="table-file">{source.source_type === 'video' ? <Video size={16}/> : <FileText size={16}/>}<strong>{source.filename}</strong></span></td><td><span className="type-label">{source.source_type}</span></td><td className="muted-cell">SRC-{String(source.id).padStart(4, '0')}</td><td className="muted-cell">{source.created_at ? new Date(source.created_at).toLocaleDateString() : '—'}</td><td><DraftControls source={source} busy={busy} onDraft={onDraft}/></td></tr>)}</tbody></table></div> : <EmptyState title="Your source library is empty" text="Choose a PDF or recording above. Processing status will be shown after the API confirms indexing."/>}
+      {loading ? <SkeletonRows/> : sources.length ? <div className="table-wrap"><table className="data-table"><thead><tr><th>Source</th><th>Type</th><th>Identifier</th><th>Added</th><th/></tr></thead><tbody>{sources.map((source) => <tr key={source.id}><td><span className="table-file">{source.source_type === 'video' ? <Video size={16}/> : <FileText size={16}/>}<strong>{source.filename}</strong></span></td><td><span className="type-label">{source.source_type}</span></td><td className="muted-cell">SRC-{String(source.id).padStart(4, '0')}</td><td className="muted-cell">{source.created_at ? new Date(source.created_at).toLocaleDateString() : '—'}</td><td>{source.source_type === 'video' && <button className="text-action" onClick={() => onInspect(source.id)}>Inspect recording</button>}
+      <DraftControls source={source} busy={busy} onDraft={onDraft}/></td></tr>)}</tbody></table></div> : <EmptyState title="Your source library is empty" text="Choose a PDF or recording above. Processing status will be shown after the API confirms indexing."/>}
     </section>
   </>;
 }
-function VideoAnalysisWorkspace({ sources, onDraft, onOpenProcedure, externalBusy = false }) {
-  const [sourceId, setSourceId] = useState('');
+function VideoAnalysisWorkspace({ sourceId, setSourceId, sources, onDraft, onOpenProcedure, externalBusy = false }) {
+  const selected = sources.find(row => String(row.id) === sourceId);
+  const audio = /\.(wav|mp3|m4a)$/i.test(selected?.filename || '');
   const [analysis, setAnalysis] = useState(null);
   const [timeline, setTimeline] = useState([]);
   const [drafts, setDrafts] = useState([]);
@@ -292,32 +297,50 @@ function VideoAnalysisWorkspace({ sources, onDraft, onOpenProcedure, externalBus
   const [draftingFullSop, setDraftingFullSop] = useState(false);
   const [generatedVideoSop, setGeneratedVideoSop] = useState(null);
 
-  const load = async (id) => {
+  const sequence = useRef(0);
+  const load = async (id, poll = false) => {
     if (!id) return;
+    const serial = ++sequence.current;
     try {
-      const [status, events, savedDrafts] = await Promise.all([
-        request(`/api/sources/${id}/video-analysis`),
-        request(`/api/sources/${id}/evidence-timeline`),
-        request(`/api/sources/${id}/video-sop-drafts`),
-      ]);
+      const status = await request('/api/sources/' + id + '/video-analysis');
+      if (serial !== sequence.current) return;
       setAnalysis(status);
+      if (poll && ['running', 'pending'].includes(status.status) &&
+          status.progress === analysis?.progress && status.run_id === analysis?.run_id) return;
+      const events = await request('/api/sources/' + id + '/evidence-timeline');
+      if (serial !== sequence.current) return;
       setTimeline(events);
-      setDrafts(savedDrafts.video_sop_drafts || []);
-      setError('');
+      if (!poll) {
+        const saved = await request('/api/sources/' + id + '/video-sop-drafts');
+        if (serial === sequence.current) setDrafts(saved.video_sop_drafts || []);
+      }
+      if (serial === sequence.current) setError('');
     } catch (err) {
-      setError(err.message);
+      if (serial === sequence.current) setError(err.message);
     }
   };
-  useEffect(() => { setGeneratedVideoSop(null); setAnalysis(null); setTimeline([]); setDrafts([]); if (sourceId) load(sourceId); }, [sourceId]);
   useEffect(() => {
-    if (!sourceId || !['pending','running','extracting_frames','analysing_frames','aligning_evidence','indexing'].includes(analysis?.status)) return;
-    const timer = setInterval(() => load(sourceId), 4000);
-    return () => clearInterval(timer);
-  }, [sourceId, analysis?.status]);
-  const act = async (fn) => { setBusy(true); setError(''); try { await fn(); } catch (err) { setError(err.message); } finally { setBusy(false); } };
-  const start = () => act(async () => { await request(`/api/sources/${sourceId}/video-analysis`, { method: 'POST' }); await load(sourceId); });
+    load(sourceId);
+    return () => { sequence.current++; };
+  }, [sourceId]);
+  const start = async (force = false) => {
+    if (force && !window.confirm('Run visual analysis again? Earlier notes and procedures will be preserved.')) return;
+    setBusy(true);
+    setError('');
+    try {
+      await request('/api/sources/' + sourceId + '/video-analysis' + (force ? '?force=true' : ''), { method: 'POST' });
+      await load(sourceId);
+    } catch (err) { setError(err.message); }
+    finally { setBusy(false); }
+  };
   const running = ['pending','running','extracting_frames','analysing_frames','aligning_evidence','indexing'].includes(analysis?.status);
+  useEffect(() => {
+    if (!running || busy || draftingFullSop) return;
+    const timer = setTimeout(() => load(sourceId, true), 4000);
+    return () => clearTimeout(timer);
+  }, [sourceId, analysis, running, busy, draftingFullSop, error]);
   const metrics = analysis?.metrics || {};
+  const budgetOnly = analysis?.status === 'partially_completed' && metrics.candidate_windows_not_detailed > 0 && !metrics.failed_detailed_frames;
   const fullDraft = generatedVideoSop || drafts[0] || null;
   const draftManifest = fullDraft?.generation?.evidence_manifest || fullDraft?.evidence_manifest || [];
   const draftWarnings = [...(fullDraft?.procedure?.warnings || fullDraft?.warnings || []), ...(fullDraft?.generation?.coverage_warnings || [])]
@@ -340,26 +363,48 @@ function VideoAnalysisWorkspace({ sources, onDraft, onOpenProcedure, externalBus
   };
 
   return <>
-    <PageIntro title="Inspect the recording and draft from its transcript." text="Video analysis remains available for visual inspection. Full-video SOP drafts use only the selected source’s stored timestamped transcript; visual observations, analysis coverage, and expert records do not affect generation."/>
+    <PageIntro title="Review a recording and capture decisions." text="Inspect sampled moments and record the cues behind a decision. Only the timestamped transcript goes into the SOP generator."/>
     <section className="surface discovery-toolbar">
-      <label className="form-control"><span>VIDEO SOURCE</span><select value={sourceId} onChange={(event) => setSourceId(event.target.value)}><option value="">Select a video source</option>{sources.map((source) => <option key={source.id} value={source.id}>{source.filename} · source {source.id}</option>)}</select></label>
-      {sourceId && <><span className="status status-draft">{analysis?.status || 'loading'}</span><button className="button button-primary" disabled={busy || running || analysis?.status === 'completed'} onClick={start}><BrainCircuit size={15}/>{analysis?.status === 'failed' || analysis?.status === 'partially_completed' ? 'Resume analysis' : 'Analyze video'}</button></>}
+      <label className="form-control"><span>VIDEO SOURCE</span>
+        <select value={sourceId} disabled={busy || draftingFullSop} onChange={event => setSourceId(event.target.value)}>
+          <option value="">Select a recording</option>
+          {sources.map(source => <option key={source.id} value={source.id}>{source.filename} · source {source.id}</option>)}
+        </select>
+      </label>
+      {selected && !audio && <button className="button button-primary" disabled={busy || running || !analysis}
+        onClick={() => start(analysis?.status === 'completed')}>
+        <BrainCircuit size={15}/>{busy || running ? 'Analyzing…' : analysis?.status === 'completed' ? 'Run new analysis' :
+          budgetOnly ? 'Check updated budget' : ['failed','partially_completed'].includes(analysis?.status) ? 'Resume analysis' : 'Analyze video'}
+      </button>}
     </section>
-    {error && <div className="message message-error" role="alert"><XCircle size={15}/>{error}</div>}
-    {analysis && <div className="analysis-progress"><span>{analysis.status === 'failed' ? `Analysis failed during ${analysis.stage || 'processing'}: ${analysis.error}` : `${analysis.stage || analysis.status} · ${analysis.progress || 0}%`}</span><div><i style={{ width: `${analysis.progress || 0}%` }}/></div><small>{metrics.motion_scan_samples ?? 0} motion samples at {metrics.motion_scan_fps ? Number(metrics.motion_scan_fps).toFixed(2) : '—'} fps · baseline interval {metrics.candidate_baseline_interval_seconds ? `${Number(metrics.candidate_baseline_interval_seconds).toFixed(1)}s` : '—'} · {metrics.candidate_count ?? 0} candidates · {metrics.windows_selected ?? 0} windows · {metrics.detailed_frames_completed ?? 0}/{metrics.detailed_frames_selected ?? 0} detailed frames · {metrics.candidate_windows_screened_out ?? 0} lower-priority windows screened out · {metrics.candidate_windows_not_detailed ?? 0} important or failed windows not detailed · {metrics.vision_requests_completed ?? 0} vision batches</small>{analysis.warnings?.length > 0 && <ul>{analysis.warnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul>}</div>}
-    {sourceId && <>
-      <section className="surface timeline-panel" id="video-evidence">
-        <SectionHeading title="Video analysis timeline" detail="Inspect transcript timing, visual observations, and coverage here. Visual analysis is not used to generate SOP drafts."/>
-        {analysis?.contact_sheets?.length > 0 && <div className="contact-sheet-list"><h3>Coarse screening sheets</h3>{analysis.contact_sheets.map((sheet) => <figure key={sheet.number}><img src={`${API}${sheet.url}`} alt={`Candidate frames contact sheet ${sheet.number}`} loading="lazy"/><figcaption>Screening sheet {sheet.number} · candidate labels map to the timestamps below</figcaption></figure>)}</div>}
-        {timeline.length ? <div className="evidence-timeline">{timeline.map((entry, index) => entry.kind === 'action_window'
-          ? <article className="evidence-entry action-window" key={`window-${entry.window_id}`}><time>{Number(entry.timestamp_start).toFixed(1)}–{Number(entry.timestamp_end).toFixed(1)}s</time><div className="evidence-entry-content"><b>Candidate action window · {entry.status}</b><p>{entry.selection_reason}</p>{entry.transcript_segments?.map((segment, segmentIndex) => <p key={segmentIndex}><b>Transcript</b> {segment.text}</p>)}{entry.summary?.sequence_summary && <p><b>Unverified visual sequence summary</b> {entry.summary.sequence_summary}</p>}{entry.summary?.uncertainties?.length > 0 && <p><b>Uncertainty</b> {entry.summary.uncertainties.join(' · ')}</p>}{entry.comparison?.explanation && <p><b>SOP comparison · {entry.comparison.relationship}</b> {entry.comparison.explanation}</p>}</div></article>
-          : <article className="evidence-entry" key={`${entry.frame_id || entry.timestamp_start}-${index}`}><time>{Number(entry.timestamp_start).toFixed(1)}s</time>{entry.frame_url && <img src={`${API}${entry.frame_url}`} alt={`Frame at ${entry.timestamp_start} seconds`} loading="lazy"/>}<div className="evidence-entry-content">{entry.candidate && <small>Candidate score {Number(entry.candidate.score).toFixed(2)} · {entry.candidate.selected_for_detail ? 'selected for detailed analysis' : entry.candidate.is_contact_sample ? 'contact sheet only' : 'coverage sample'} · {entry.candidate.selection_reason || entry.candidate.reasons?.join(', ')}</small>}{entry.frame_status === 'failed' && <p>Visual analysis failed for this frame. Retry will preserve other completed frames.</p>}{entry.audio_text && <div><b>Transcript</b><p>{entry.audio_text}</p></div>}{entry.visual?.description && <div><b>AI visual observation · unverified</b><p>{entry.visual.description}</p></div>}{entry.visual?.uncertainties?.length > 0 && <div><b>Uncertainty</b><p>{entry.visual.uncertainties.join(' · ')}</p></div>}{entry.sequence && <div><b>Sampled sequence · not continuous motion</b><p>{[...(entry.sequence.visible_changes || []), ...(entry.sequence.suggested_but_unproven || []).map((item) => `Unproven: ${item}`)].join(' · ')}</p></div>}</div></article>
-        )}</div> : <EmptyState icon={Video} title="No visual timeline yet" text={analysis?.status === 'failed' ? 'Transcript data remains available; resume analysis to continue visual coverage.' : 'Analyze this video to populate timestamped transcript and visual evidence.'}/>}
-      </section>
+    {error && <div className="message message-error" role="alert"><XCircle size={15}/>{error}
+      <button onClick={() => load(sourceId)}>Retry</button></div>}
+    {selected && <>
+      {analysis && !audio && analysis.status !== 'not_started' && <div className="analysis-progress" role="status">
+        <strong>{analysis.status === 'completed' ? 'Analysis complete' :
+          analysis.status.replaceAll('_', ' ') + ' · ' + analysis.stage.replaceAll('_', ' ')} · {analysis.progress}%</strong>
+        <div><i style={{ width: analysis.progress + '%' }}/></div>
+        <small>Run {analysis.run_id || 'pending'} · {metrics.motion_scan_samples ?? 0} motion samples · {metrics.candidate_count ?? 0} candidates
+          {' · '}{metrics.detailed_frames_completed ?? 0}/{metrics.detailed_frames_selected ?? 0} planned samples
+          {metrics.uniform_detail_samples > 0 && ' (' + metrics.uniform_detail_samples + ' uniform)'}
+          {' · '}{metrics.detailed_windows_covered ?? 0}/{metrics.detailed_windows_planned ?? metrics.windows_selected ?? 0} planned windows
+          {' · '}{metrics.candidate_windows_screened_out ?? 0} screened out · {metrics.candidate_windows_not_detailed ?? 0} unresolved
+        </small>
+        {analysis.error && <p>{analysis.error}</p>}
+        {budgetOnly && <p>Inspect gaps in the timeline. Ask the operator to increase the detail frame budget before checking again.</p>}
+        {analysis.warnings?.map((warning, index) => <p key={index}>{warning}</p>)}
+        <details><summary>Sampling details</summary>
+          <p>{analysis.model} · {metrics.motion_scan_fps?.toFixed(2) || '—'} scan fps · {metrics.candidate_baseline_interval_seconds || '—'} s baseline
+            {' · '}{metrics.contact_candidates ?? 0} screening images · {metrics.detail_frame_budget_ceiling ?? '—'} frame limit
+            {' · '}{metrics.vision_requests_completed ?? 0} successful requests</p>
+          <p>Completion measures the processing plan. Movement between samples can be missed.</p>
+        </details>
+      </div>}
+      <VideoEvidence sourceId={sourceId} analysis={analysis} entries={timeline} audio={audio}/>
       <section className="surface video-sop-workspace">
         <SectionHeading title="Full-video SOP draft" detail={`Source ${sourceId} · transcript-only generation. ${analysis?.run_id ? `Analysis run ${analysis.run_id} is retained for inspection separately.` : 'Video analysis is optional and does not gate drafting.'}`}/>
         {fullDraft && <article className="expert-question video-sop-result"><div className="question-meta"><span>Full-video draft · version {fullDraft.generation?.version ?? fullDraft.version}</span><Status value={fullDraft.status || fullDraft.procedure?.status || 'draft'}/>{(fullDraft.generation?.run_id ?? fullDraft.run_id) != null && <span>Analysis provenance run {fullDraft.generation?.run_id ?? fullDraft.run_id}</span>}</div><strong>{fullDraft.title || fullDraft.procedure?.title}</strong><p>{fullDraft.description || fullDraft.procedure?.description}</p>{draftWarnings.map((warning, index) => <div className="review-callout" key={index}><ShieldAlert size={15}/><span>{displayValue(warning)}</span></div>)}<small>{Object.entries(draftEvidenceCounts).map(([key, value]) => `${key.replaceAll('_', ' ')}: ${value}`).join(' · ')}</small>{draftManifest.length > 0 && <details className="draft-evidence"><summary>Supporting transcript references ({draftManifest.length})</summary><ul>{draftManifest.map((item, index) => <li key={`${item.kind}-${item.id}-${index}`}><span>{item.kind.replaceAll('_', ' ')}</span><a href="#video-evidence">{item.source_ref}</a>{item.timestamp && <small>{item.timestamp}</small>}</li>)}</ul></details>}<button className="button button-outline button-small" disabled={externalBusy} onClick={() => onOpenProcedure(fullDraft.procedure || fullDraft)}><ClipboardCheck size={14}/> Open in SOP review</button></article>}
-        {drafts.slice(1).map((item) => <article className="legacy-proposal" key={`video-sop-${item.version}`}><b>Version {item.version} · {item.procedure.status}</b><span>{item.procedure.title} · run {item.run_id}</span><button className="button button-outline button-small" onClick={() => onOpenProcedure(item.procedure)}>Open version</button></article>)}
+        {drafts.slice(1).map((item) => <article className="legacy-proposal" key={`video-sop-${item.version}`}><b>Version {item.version} · {item.procedure.status}</b><span>{item.procedure.title} {item.run_id && '· run ' + item.run_id}</span><button className="button button-outline button-small" onClick={() => onOpenProcedure(item.procedure)}>Open version</button></article>)}
         <div className="discovery-sop"><div><b>Generate Full Video SOP Draft</b><p>Uses only this video’s timestamped transcript. Visual analysis is displayed above for inspection and never changes the draft. Drafts remain unapproved; unchanged transcripts reuse their existing version.</p></div><button className="button button-primary" disabled={busy || externalBusy || draftingFullSop || !sourceId} onClick={generateFullVideoSop}>{draftingFullSop || externalBusy ? <><span className="spinner"/> Generating…</> : <><ClipboardCheck size={15}/> Generate Full Video SOP Draft</>}</button></div>
       </section>
     </>}
@@ -428,7 +473,7 @@ function Assistant({ question, setQuestion, answer, sourceType, setSourceType, l
   </>;
 }
 
-function Review({ procedures, selected, edit, setEdit, search, setSearch, status, setStatus, busy, onChoose, onSave, onReview }) {
+function Review({ video, procedures, selected, edit, setEdit, search, setSearch, status, setStatus, busy, onChoose, onSave, onReview }) {
   const updateStep = (index, key, value) => setEdit((state) => ({ ...state, steps: state.steps.map((step, stepIndex) => stepIndex === index ? { ...step, [key]: value } : step) }));
   const dirty = selected && edit && JSON.stringify(procedureEditor(selected)) !== JSON.stringify(edit);
   const changeReview = (action) => {
@@ -444,6 +489,7 @@ function Review({ procedures, selected, edit, setEdit, search, setSearch, status
     <section className="surface review-editor">{selected && edit ? <>
       <div className="editor-top"><div><span className="overline">PROCEDURE {selected.id} · {selected.status.toUpperCase()}</span><h2>{selected.status === 'draft' ? 'Review draft' : 'Procedure details'}</h2></div><Status value={selected.status}/></div>
       <div className="review-callout"><ShieldCheck size={17}/><span>Compare each instruction with its cited source. Only approve information verified by a qualified expert.</span></div>
+      {video && <ReviewerNotes key={selected.source_id} sourceId={selected.source_id}/>}
       <label className="form-control"><span>PROCEDURE TITLE</span><input value={edit.title} onChange={(event) => setEdit({ ...edit, title: event.target.value })}/></label>
       <label className="form-control"><span>DESCRIPTION</span><textarea rows="3" value={edit.description} onChange={(event) => setEdit({ ...edit, description: event.target.value })}/></label>
       <div className="editor-columns"><label className="form-control"><span>REQUIRED TOOLS <i>· one per line</i></span><textarea rows="4" value={edit.toolsText} onChange={(event) => setEdit({ ...edit, toolsText: event.target.value })} placeholder="Verify tools against the source"/></label><label className="form-control"><span>SAFETY NOTES <i>· one per line</i></span><textarea rows="4" value={edit.warningsText} onChange={(event) => setEdit({ ...edit, warningsText: event.target.value })} placeholder="Confirm warnings with an expert"/></label></div>

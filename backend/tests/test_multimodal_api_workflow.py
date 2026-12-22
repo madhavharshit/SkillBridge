@@ -805,5 +805,94 @@ class TrainingWorkflowTests(unittest.TestCase):
             self.assertNotIn(self.pid, [p["id"] for p in self.client.get("/api/training/procedures").json()])
 
 
+class AnalysisResumeTests(unittest.TestCase):
+    def setUp(self):
+        self.assertTrue(engine.dialect.name == "sqlite" and engine.url.database.endswith("/test.db"))
+        Base.metadata.drop_all(bind=engine)
+        Base.metadata.create_all(bind=engine)
+
+    def test_distinct_requests_with_same_decoded_time_share_one_frame(self):
+        from pathlib import Path
+        from app.video_jobs import _ensure_frame_rows
+        with tempfile.TemporaryDirectory() as directory, SessionLocal() as db:
+            frame_path = Path(directory) / "sample.jpg"
+            frame_path.write_bytes(b"jpeg")
+            source = Source(filename="sample.mp4", file_path="/unused", source_type="video")
+            db.add(source)
+            db.flush()
+            run = VideoPipelineRun(source_id=source.id, input_sha256="a"*64, config_sha256="b"*64,
+                                   strategy_version="test")
+            db.add(run)
+            db.flush()
+            rows = [VideoCandidate(run_id=run.id, source_id=source.id, timestamp_seconds=t) for t in (1.9, 2)]
+            db.add_all(rows)
+            db.commit()
+            extracted = [dict(requested_timestamp_seconds=t, timestamp_seconds=1.9, frame_path=str(frame_path))
+                         for t in (1.9, 2)]
+            with patch("app.video_jobs.extract_frames_at", return_value=extracted):
+                _ensure_frame_rows(db, source, run, rows, Path(directory))
+            self.assertEqual(rows[0].frame_id, rows[1].frame_id)
+            self.assertEqual(db.query(VideoFrame).count(), 1)
+
+    def test_retry_keeps_screening_plan_and_completed_frames(self):
+        import subprocess
+        from pathlib import Path
+        from app.video_jobs import config
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "motion.mp4"
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+                            "testsrc2=size=320x180:duration=7:rate=8", "-c:v", "mpeg4", str(path)], check=True)
+            with SessionLocal() as db:
+                source = Source(source_type="video", filename=path.name, file_path=str(path))
+                db.add(source)
+                db.flush()
+                sid = source.id
+                db.add(VideoAnalysis(source_id=sid, status="pending"))
+                db.commit()
+            attempts = []
+
+            def batch(frames, source_id):
+                attempts.append([f["frame_id"] for f in frames])
+                if len(attempts) == 1:
+                    raise RuntimeError("Unavailable")
+                return dict(observations=[dict(frame_id=str(f["frame_id"]), description="A test image.",
+                                               objects=["pattern"], uncertainties=[]) for f in frames],
+                            sequence_summary="Batch " + str(len(attempts)), visible_changes=[], uncertainties=[])
+
+            def inspect():
+                with SessionLocal() as db:
+                    run = db.query(VideoPipelineRun).filter_by(source_id=sid).one()
+                    rows = db.query(VideoCandidate).filter_by(run_id=run.id).order_by(VideoCandidate.id).all()
+                    windows = db.query(VideoActionWindow).filter_by(run_id=run.id).all()
+                    return (run.status, [(r.id, r.frame_id, r.selected_for_detail) for r in rows],
+                            [json.loads(w.summary) for w in windows if w.summary])
+
+            with patch("app.video_jobs.screen_contact_sheet", return_value=[]) as screen, \
+                    patch("app.video_jobs.analyze_frame_batch", side_effect=batch), \
+                    patch("app.video_jobs._approved_procedure_references", return_value=[]), \
+                    patch("app.knowledge.knowledge_index.search", return_value=[]), \
+                    patch.object(config, "VIDEO_VISION_BATCH_SIZE", 2):
+                _run(sid)
+                first, plan, _ = inspect()
+                self.assertEqual(first, "partially_completed")
+                self.assertGreater(len(attempts), 1)
+                count, sheets = len(attempts), screen.call_count
+                _run(sid)
+                second, after, summaries = inspect()
+                self.assertEqual(second, "completed")
+                self.assertEqual(plan, after)
+                self.assertEqual(attempts[count:], [attempts[0]])
+                self.assertEqual(screen.call_count, sheets)
+                for summary in summaries:
+                    self.assertEqual(summary["timestamps"], sorted(summary["timestamps"]))
+                    self.assertTrue(summary["sample_changes"])
+                _run(sid)
+                self.assertEqual(len(attempts), count + 1)
+                self.assertEqual(screen.call_count, sheets)
+                with SessionLocal() as db:
+                    self.assertEqual(db.query(KnowledgeChunk).filter_by(source_id=sid).count(), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

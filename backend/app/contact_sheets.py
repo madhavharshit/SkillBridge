@@ -21,15 +21,38 @@ _FONT = {
 }
 
 
-def _thumbnail(path: str, width: int, height: int) -> np.ndarray:
+def _thumbnail(path: str, width: int, height: int, pad=True) -> np.ndarray:
+    scale = f"scale={width}:{height}"
+    if pad:
+        scale += f":force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
     command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", path, "-frames:v", "1",
-               "-vf", f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black",
+               "-vf", scale,
                "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
     result = subprocess.run(command, capture_output=True, timeout=20)
     expected = width * height * 3
     if result.returncode or len(result.stdout) != expected:
         raise ValueError(f"Could not decode contact-sheet image: {Path(path).name}")
     return np.frombuffer(result.stdout, dtype=np.uint8).reshape(height, width, 3)
+
+
+def screening_pixels(path: str) -> np.ndarray:
+    return _thumbnail(path, 160, 90, pad=False)
+
+
+def uniform_frame(pixels: np.ndarray) -> bool:
+    """Only reject essentially solid images. Keep small local detail."""
+    return bool(np.max(np.ptp(pixels, axis=(0, 1))) <= 3)
+
+
+def compare_samples(frames, pixels):
+    """Record measured differences between consecutive samples, across batch boundaries."""
+    result = []
+    for left, right in zip(frames, frames[1:]):
+        delta = np.abs(pixels[left.id].astype(np.int16) - pixels[right.id])
+        result.append({"from_frame": left.id, "to_frame": right.id,
+                       "start": left.timestamp_seconds, "end": right.timestamp_seconds,
+                       "changed_percent": round(100 * float(np.mean(delta.max(axis=2) > 18)), 3)})
+    return result
 
 
 def _draw_label(canvas: np.ndarray, x: int, y: int, label: str):

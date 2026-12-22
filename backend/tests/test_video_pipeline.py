@@ -345,5 +345,54 @@ class ContactSheetTests(unittest.TestCase):
                 create_contact_sheet([{"frame_id": 44, "timestamp_seconds": 3, "frame_path": str(Path(temp) / "missing.jpg")}], str(Path(temp) / "bad.jpg"))
 
 
+class EvidenceIntegrityTests(unittest.TestCase):
+    def test_independent_extraction_passes_never_replace_another_timestamp(self):
+        import subprocess
+        from app.contact_sheets import screening_pixels, uniform_frame, compare_samples
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as temp:
+            movie = Path(temp) / "colors.mp4"
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+                            "color=c=red:s=128x128:r=6:d=1", "-f", "lavfi", "-i",
+                            "color=c=blue:s=128x128:r=6:d=1", "-filter_complex",
+                            "[0:v][1:v]concat=n=2:v=1:a=0", "-c:v", "mpeg4", str(movie)], check=True)
+            first = extract_frames_at(str(movie), temp, [0.25])[0]
+            first_path = Path(first["frame_path"])
+            data = first_path.read_bytes()
+            second = extract_frames_at(str(movie), temp, [1.5])[0]
+            self.assertNotEqual(first["frame_path"], second["frame_path"])
+            self.assertEqual(data, first_path.read_bytes())
+            pixels = {i: screening_pixels(row["frame_path"]) for i, row in enumerate([first, second])}
+            self.assertTrue(all(uniform_frame(image) for image in pixels.values()))
+            points = [SimpleNamespace(id=i, timestamp_seconds=r["timestamp_seconds"])
+                      for i, r in enumerate([first, second])]
+            self.assertEqual(compare_samples(points, pixels)[0]["changed_percent"], 100)
+            pixels[1] = pixels[1].copy()
+            pixels[1][0, 0, 0] = 180
+            self.assertFalse(uniform_frame(pixels[1]))
+
+    def test_secondary_cue_and_nearby_samples_respect_fps_and_budget(self):
+        plan = plan_detail_frames([dict(start_seconds=0, end_seconds=10, priority=True,
+                                        anchor=3, secondary_anchor=8, score=0.9)], 10, 5, fps=2)
+        times = plan["timestamps_by_window"][0]
+        for t in [2.5, 3, 3.5, 8]:
+            self.assertIn(t, times)
+        self.assertLessEqual(len(times), plan["budget"])
+
+    def test_repetitive_descriptions_and_invalid_details_retry_once(self):
+        with tempfile.TemporaryDirectory() as temp:
+            frame = Path(temp) / "image.jpg"
+            frame.write_bytes(b"jpeg")
+            context = [dict(frame_id=5, frame_path=str(frame), timestamp_seconds=0)]
+            for invalid in [dict(description="Same phrase " * 6), dict(description=""), dict(objects="tool")]:
+                item = dict(frame_id="5", description="A label.", uncertainties=[])
+                item.update(invalid)
+                response = dict(observations=[item], sequence_summary="", visible_changes=[], uncertainties=[])
+                with patch("app.vision_analysis._post_chat", return_value=json.dumps(response)) as call:
+                    with self.assertRaisesRegex(ValueError, "after one retry"):
+                        analyze_frame_batch(context, 1)
+                self.assertEqual(call.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

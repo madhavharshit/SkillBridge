@@ -37,6 +37,7 @@ def inspect_media(path):
             raise ValueError
         if seconds > 4 * 3600 or any(s.get("width", 0) * s.get("height", 0) > 33554432 for s in streams):
             raise HTTPException(413, "Media must be at most four hours and 32 megapixels per frame.")
+        return any(s["codec_type"] == "audio" for s in streams)
     except (subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
         raise HTTPException(400, "Invalid media or the format does not match its extension.") from exc
 
@@ -84,8 +85,7 @@ def receive(file, splitter=None):
                 output.write(block)
         if document:
             return name, path, pdf_entries(path, name, splitter)
-        inspect_media(path)
-        return name, path
+        return name, path, inspect_media(path)
     except Exception:
         path.unlink(missing_ok=True)
         raise

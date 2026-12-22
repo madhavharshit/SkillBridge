@@ -45,7 +45,7 @@ def extract_frames_at(video_path: str, output_dir: str, timestamps: list[float],
         if key in seen:
             continue
         seen.add(key)
-        frame_path = output / f"frame-{ordinal:06d}.jpg"
+        frame_path = output / f"sample-{round(key * 1000):012d}.jpg"
         vf = f"scale=w='min({size},iw)':h='min({size},ih)':force_original_aspect_ratio=decrease,showinfo"
         # A target at/after the final presentation timestamp can yield no frame.
         # Retry slightly earlier only in that case; persist FFmpeg's actual PTS.
@@ -53,19 +53,21 @@ def extract_frames_at(video_path: str, output_dir: str, timestamps: list[float],
         seek_points.extend(max(0.0, requested - offset) for offset in (0.05, 0.15, 0.35, 0.75))
         completed = None
         for seek_point in dict.fromkeys(seek_points):
-            command = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "info", "-copyts", "-ss", f"{seek_point:.3f}",
+            command = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "info", "-copyts", "-start_at_zero", "-ss", f"{seek_point:.3f}",
                        "-i", str(source), "-frames:v", "1", "-vf", vf, "-q:v", "4", str(frame_path)]
             try:
                 completed = subprocess.run(command, capture_output=True, text=True, timeout=60)
             except (OSError, subprocess.SubprocessError) as exc:
                 raise RuntimeError(f"FFmpeg could not extract the frame requested at {requested:.2f}s.") from exc
-            if completed.returncode == 0 and frame_path.is_file() and frame_path.stat().st_size:
+            if completed.returncode == 0 and "pts_time:" in completed.stderr and frame_path.is_file() and frame_path.stat().st_size:
                 break
         if completed is None or completed.returncode or not frame_path.is_file() or not frame_path.stat().st_size:
             detail = completed.stderr[-300:] if completed is not None and completed.stderr else "no frame was decoded"
             raise RuntimeError(f"FFmpeg could not extract the frame requested at {requested:.2f}s: {detail}")
         pts_match = re.search(r"pts_time:([0-9]+(?:\.[0-9]+)?)", completed.stderr)
-        actual = float(pts_match.group(1)) if pts_match else requested
+        if not pts_match:
+            raise RuntimeError("No presentation timestamp for the selected frame.")
+        actual = float(pts_match.group(1))
         results.append({"frame_number": ordinal, "timestamp_seconds": actual,
                         "requested_timestamp_seconds": requested, "frame_path": str(frame_path)})
     return results

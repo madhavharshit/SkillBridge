@@ -30,6 +30,4 @@ def transcribe_video(path: str, language: str, filename: str | None = None):
                 "start_seconds": start,
                 "end_seconds": end,
             })
-    if not transcript:
-        raise ValueError("No speech was detected in the video/audio file.")
     return transcript, info

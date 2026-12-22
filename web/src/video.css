@@ -1,0 +1,96 @@
+.evidence-studio {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
+  margin-bottom: 16px;
+  color: #384e60;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.recording-pane, .moment-stream { padding: 18px; min-width: 0; }
+.recording-pane { border-right: 1px solid #e5ebef; }
+.recording-pane video, .recording-pane audio {
+  width: 100%;
+  display: block;
+  max-height: 40vh;
+  background: #142234;
+  border-radius: 6px;
+}
+.evidence-studio img { max-width: 100%; border-radius: 5px; }
+.recording-pane > .moment-actions { justify-content: space-between; margin: 12px 0; }
+.moment-actions, .moment-actions strong, .moment-actions .text-action, .moment-filters {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.moment-actions small { color: #53697a; }
+.moment-actions strong { font-variant-numeric: tabular-nums; }
+.moment-subtitle { border-left: 3px solid #247d78; background: #f1f7f6; padding: 12px; }
+.evidence-studio details, .reviewer-notes { border-top: 1px solid #e6eaf0; padding: 10px 0; }
+.evidence-studio summary, .reviewer-notes summary, .analysis-progress summary {
+  cursor: pointer;
+  font-weight: 700;
+  color: #19645f;
+}
+.moment-note, .moment-form {
+  border: 1px solid #dce6eb;
+  padding: 12px;
+  border-radius: 6px;
+  margin: 10px 0;
+  background: #fafcfd;
+  overflow-wrap: anywhere;
+}
+.moment-form .form-control { margin: 8px 0; }
+.moment-form textarea { font-size: 13px; min-height: 48px; }
+.moment-note dl { margin: 10px 0; }
+.moment-note dt { font-weight: 700; }
+.moment-note dd { margin: 0 0 6px; white-space: pre-line; }
+.moment-stream h2 { color: #142234; font-size: 17px; margin: 0; }
+.moment-stream p, .recording-pane p, .reviewer-notes p { margin: 6px 0 10px; overflow-wrap: anywhere; }
+.moment-filters { margin: 14px 0; }
+.moment-filters .search-field { flex: 1; min-width: 145px; margin: 0; }
+.moment-filters select { background: white; color: #334657; border: 1px solid #dce4ea; border-radius: 5px; padding: 8px; font: inherit; }
+.moment-results { max-height: 64vh; overflow-y: auto; }
+.moment-row {
+  border-top: 1px solid #e6eaf0;
+  padding: 14px 10px;
+  overflow-wrap: anywhere;
+  display: flow-root;
+}
+.moment-row .moment-actions { margin-bottom: 8px; }
+.moment-row .text-action { margin-left: auto; }
+.moment-row small { display: block; color: #52687a; }
+.moment-row img { float: left; width: 31%; margin: 4px 12px 6px 0; }
+.moment-row details { clear: both; }
+.moment-time {
+  background: #e7f3f1;
+  border: 0;
+  border-radius: 4px;
+  color: #155f59;
+  font: 600 12px monospace;
+  padding: 8px;
+  cursor: pointer;
+}
+.moment-time:hover { background: #cde9e4; }
+.moment-row.at-playhead { background: #f3f9f8; box-shadow: inset 2px 0 #247d78; }
+.moment-caution { color: #89510f; }
+.reviewer-notes { font-size: 12px; margin-bottom: 12px; }
+.evidence-studio [role=alert] { color: #983b32; }
+.evidence-studio [role=status] { color: #126358; }
+.discovery-toolbar .form-control, .discovery-toolbar .form-control select { min-width: 0; max-width: 100%; }
+.workspace .analysis-progress, .workspace .analysis-progress small { font-size: 12px; line-height: 1.6; color: #405568; }
+@media (max-width: 960px) {
+  .evidence-studio { grid-template-columns: minmax(0, 1fr); }
+  .recording-pane { border-right: none; border-bottom: 1px solid #e5ebef; }
+  .recording-pane, .moment-stream { padding: 12px; }
+  .moment-results { max-height: 52vh; }
+  .moment-filters select, .moment-filters .search-field { width: 100%; }
+  .moment-actions button { min-height: 40px; }
+  .discovery-toolbar { flex-wrap: wrap; }
+  .discovery-toolbar .form-control { flex-basis: 100%; }
+}
+
+.sample-differences > div { display: grid; grid-template-columns: 1fr 1fr 64px; gap: 8px; align-items: center; margin: 8px 0; }
+.sample-differences button { padding: 0; cursor: pointer; color: #19645f; background: #edf5f4; font: 12px monospace; border: none; border-radius: 5px; }
+.sample-differences button img { width: 100%; float: none; display: block; margin: 0 0 5px; }
+.moment-actions .text-action { font-size: 12px; padding: 6px 0; }

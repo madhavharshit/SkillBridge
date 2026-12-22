@@ -24,6 +24,8 @@ def probe_video(path: str) -> dict:
     except (ValueError, ZeroDivisionError):
         rate = 0.0
     duration = float(stream.get("duration") or metadata.get("format", {}).get("duration") or 0)
+    if not np.isfinite(duration) or duration <= 0:
+        raise ValueError("The video has no usable duration.")
     tags = stream.get("tags", {})
     side_data = stream.get("side_data_list", [])
     rotation = next((int(item.get("rotation", 0)) for item in side_data if "rotation" in item), None)
@@ -278,8 +280,10 @@ def adaptive_detail_budget(duration: float, windows: list[dict], maximum: int,
     baseline_slots = min(maximum, baseline_target)
     if priority_count:
         baseline_slots = min(baseline_slots, max(1, maximum // 3))
-    minimum = min(maximum, 3)
-    return min(maximum, max(minimum, baseline_slots + min(priority_count * 2, maximum - baseline_slots)))
+    # Include distinct secondary peaks in the budget. A merged window can
+    # otherwise lose its after-sample even though capacity is available.
+    secondary = sum(w.get("secondary_anchor") is not None for w in windows)
+    return min(maximum, max(3, baseline_slots + priority_count * 2 + secondary))
 
 
 def select_dense_timestamps(windows: list[dict], budget: int = 25, fps: float = 3.0,
@@ -299,7 +303,7 @@ def select_dense_timestamps(windows: list[dict], budget: int = 25, fps: float = 
     used: set[float] = set()
 
     def add(index: int, timestamp: float) -> bool:
-        timestamp = round(min(max(float(timestamp), 0.0), duration), 3)
+        timestamp = round(min(max(float(timestamp), 0.0), duration), 2)
         if timestamp in used or len(used) >= budget:
             return False
         used.add(timestamp)
@@ -324,7 +328,7 @@ def select_dense_timestamps(windows: list[dict], budget: int = 25, fps: float = 
             break
         index, window = min(available, key=lambda pair: (
             abs((pair[1]["start_seconds"] + pair[1]["end_seconds"]) / 2 - target), pair[1]["start_seconds"]))
-        center = (window["start_seconds"] + window["end_seconds"]) / 2
+        center = window.get("anchor", (window["start_seconds"] + window["end_seconds"]) / 2)
         if add(index, center):
             chosen_baseline.add(index)
 
@@ -337,27 +341,39 @@ def select_dense_timestamps(windows: list[dict], budget: int = 25, fps: float = 
             break
         if not window.get("priority") and any(item.get("priority") for item in windows):
             continue
-        center = (window["start_seconds"] + window["end_seconds"]) / 2
+        center = window.get("anchor", (window["start_seconds"] + window["end_seconds"]) / 2)
         if add(index, center):
             selected_indices.add(index)
 
+    # A merged window may contain both a speech cue and a later motion peak.
+    for index, window in ranked:
+        if index in selected_indices and window.get("secondary_anchor") is not None:
+            add(index, window["secondary_anchor"])
     # Keep chronology inside top-ranked windows where there is capacity.
     for index, window in ranked:
         if len(used) >= budget:
             break
         if index not in selected_indices:
             continue
-        add(index, window["start_seconds"])
-        if len(used) < budget:
+        # Look on either side of the strongest signal, not just the edges of
+        # a long merged window. Leave capacity for a broader context pair.
+        if "anchor" in window:
+            anchor = window["anchor"]
+            delta = 1 / max(0.1, fps)
+            add(index, max(window["start_seconds"], anchor - delta))
+            add(index, min(window["end_seconds"], anchor + delta))
+    for index, window in ranked:
+        if index in selected_indices and len(used) < budget:
+            add(index, window["start_seconds"])
             add(index, window["end_seconds"])
 
     return {index: sorted(set(times)) for index, times in selections.items()}
 
 
 def plan_detail_frames(windows: list[dict], duration: float, maximum: int,
-                       coverage_interval_seconds: float = 30.0) -> dict:
+                       coverage_interval_seconds: float = 30.0, fps: float = 3.0) -> dict:
     budget = adaptive_detail_budget(duration, windows, maximum, coverage_interval_seconds)
-    timestamps = select_dense_timestamps(windows, budget, duration=duration,
+    timestamps = select_dense_timestamps(windows, budget, fps=fps, duration=duration,
                                          coverage_interval_seconds=coverage_interval_seconds)
     selected = set(timestamps)
     priorities = [float(window.get("score", 0)) for window in windows if window.get("priority")]

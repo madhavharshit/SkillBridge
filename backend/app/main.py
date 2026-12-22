@@ -37,6 +37,7 @@ from .video_sop import (assemble_transcript_sop_evidence, VideoSOPEvidenceError,
 from .transcription import transcribe_video
 from .source_evidence import load_source_excerpts
 from .video_jobs import start_video_analysis
+from .video_notes import router as video_notes, is_note
 from .config import STORAGE_DIR, VISION_MODEL, OLLAMA_MODEL
 from . import config as app_config
 
@@ -48,6 +49,7 @@ if not app_config.PRODUCTION:
 app = FastAPI(title="SkillBridge AR API", version="0.3.0",
               openapi_url=None if app_config.PRODUCTION else "/openapi.json")
 app.include_router(router)
+app.include_router(video_notes)
 
 
 @app.exception_handler(RequestValidationError)
@@ -149,8 +151,15 @@ def upload_document(file: UploadFile=File(...), db: Session=Depends(staff)):
 @app.post("/api/videos/upload")
 def upload_video(file: UploadFile=File(...), db: Session=Depends(staff),
                  language: Literal["auto", "ja", "en"] = Form("auto")):
-    filename, path = receive(file)
+    filename, path, has_audio = receive(file)
     source=Source(source_type="video",filename=filename,file_path=str(path)); db.add(source); db.commit(); db.refresh(source)
+    if not has_audio:
+        return {"source": source_out(source), "chunks_created": 0, "transcript": [],
+                "transcription": {"status": "no_audio", "requested_language": language,
+                    "detected_language": None, "language_probability": None, "segment_count": 0,
+                    "transcript_characters": 0, "usable_text": False, "accuracy_verified": False,
+                    "warning": "No audio track. Visual inspection and decision notes are available."},
+                "message": "Video stored without an audio track."}
     try:
         transcription, info = transcribe_video(str(path), language, filename)
         detected_language = info.language
@@ -188,17 +197,15 @@ def list_sources(db: Session=Depends(staff)):
 
 @app.post("/api/sources/{source_id}/video-analysis")
 def begin_video_analysis(source_id: int, force: bool = False, db: Session=Depends(staff)):
-    source = db.get(Source, source_id)
-    if not source or source.source_type != "video": raise HTTPException(404, "Video source not found.")
+    source = db.query(Source).filter_by(id=source_id, source_type="video").with_for_update().first()
+    if not source: raise HTTPException(404, "Video source not found.")
     job = db.query(VideoAnalysis).filter_by(source_id=source_id).one_or_none()
-    if job and job.status == "completed" and not force:
-        return {"source_id": source_id, "status": job.status, "progress": job.progress, "message": "Analysis already completed. Set force=true to start a fresh run."}
     if job and job.status in {"pending", "running", "extracting_frames", "analysing_frames", "aligning_evidence", "indexing"}:
         return {"source_id": source_id, "status": job.status, "progress": job.progress, "message": "Analysis is already running."}
     if not job:
         job = VideoAnalysis(source_id=source_id, status="pending", model_name=VISION_MODEL)
         db.add(job)
-    job.status, job.error = "pending", ""
+    job.status, job.progress, job.error = "pending", 0, ""
     db.commit()
     if not start_video_analysis(source_id, force=force):
         return {"source_id": source_id, "status": "running", "progress": job.progress, "message": "Analysis is already running."}
@@ -206,7 +213,7 @@ def begin_video_analysis(source_id: int, force: bool = False, db: Session=Depend
 
 @app.get("/api/sources/{source_id}/video-analysis")
 def get_video_analysis(source_id: int, db: Session=Depends(staff)):
-    if not db.get(Source, source_id):
+    if not db.query(Source).filter_by(id=source_id, source_type="video").first():
         raise HTTPException(404, "Video source not found.")
     job = db.query(VideoAnalysis).filter_by(source_id=source_id).one_or_none()
     if not job: return {"source_id": source_id, "status": "not_started", "progress": 0, "error": ""}
@@ -217,7 +224,7 @@ def get_video_analysis(source_id: int, db: Session=Depends(staff)):
                        for path in sorted(sheet_dir.glob("sheet-*.jpg"))] if sheet_dir and sheet_dir.is_dir() else [])
     return {"source_id": source_id, "status": job.status, "progress": job.progress, "error": job.error,
             "model": job.model_name, "run_id": run.id if run else None,
-            "stage": run.stage if run else "not_started",
+            "stage": "queued" if job.status == "pending" else run.stage if run else "not_started",
             "metrics": json.loads(run.metrics_json or "{}") if run else {},
             "warnings": json.loads(run.warnings_json or "[]") if run else [],
             "metadata": json.loads(run.metadata_json or "{}") if run else {},
@@ -230,20 +237,23 @@ def evidence_timeline(source_id: int, db: Session=Depends(staff)):
     chunks = db.query(KnowledgeChunk).filter_by(source_id=source_id).order_by(KnowledgeChunk.start_seconds, KnowledgeChunk.id).all()
     chunks = [chunk for chunk in chunks if not (chunk.source_ref or "").startswith("visual frame ·")]
     run = db.query(VideoPipelineRun).filter_by(source_id=source_id).order_by(VideoPipelineRun.id.desc()).first()
-    candidates = db.query(VideoCandidate).filter_by(run_id=run.id).order_by(VideoCandidate.timestamp_seconds).all() if run else []
+    candidates = db.query(VideoCandidate).filter_by(run_id=run.id, source_id=source_id).order_by(VideoCandidate.timestamp_seconds).all() if run else []
     if run:
         frame_ids = {candidate.frame_id for candidate in candidates if candidate.frame_id is not None}
         frames = db.query(VideoFrame).filter(VideoFrame.id.in_(frame_ids), VideoFrame.source_id == source_id).order_by(VideoFrame.timestamp_seconds).all() if frame_ids else []
     else:
         frames = db.query(VideoFrame).filter_by(source_id=source_id).order_by(VideoFrame.timestamp_seconds).all()
+    # Legacy sequences have no run key. Keep them explicitly unassigned.
     sequences = db.query(VideoSequence).filter_by(source_id=source_id).order_by(VideoSequence.timestamp_start).all()
-    candidate_by_frame = {candidate.frame_id: candidate for candidate in candidates if candidate.frame_id is not None}
+    candidate_by_frame = {candidate.frame_id: candidate for candidate in sorted(
+        candidates, key=lambda item: (item.selected_for_detail, item.is_contact_sample))
+        if candidate.frame_id is not None}
     entries = []
     for frame in frames:
         ts = frame.timestamp_seconds
-        related_audio = [c for c in chunks if c.start_seconds is not None and c.end_seconds is not None and c.start_seconds <= ts + 2 and c.end_seconds >= ts]
+        related_audio = [c for c in chunks if c.start_seconds is not None and c.end_seconds is not None and c.start_seconds <= ts <= c.end_seconds]
         candidate = candidate_by_frame.get(frame.id)
-        entries.append({"source_id": source_id, "timestamp_start": ts, "timestamp_end": ts,
+        entries.append({"source_id": source_id, "run_id": run.id if run else None, "timestamp_start": ts, "timestamp_end": ts,
                         "audio_text": " ".join(c.text for c in related_audio),
                         "visual": json.loads(frame.analysis_json or "{}") if frame.analysis_status == "completed" else None,
                         "frame_status": frame.analysis_status, "frame_id": frame.id,
@@ -254,10 +264,11 @@ def evidence_timeline(source_id: int, db: Session=Depends(staff)):
                                       "screening_status": candidate.screening_status} if candidate else None),
                         "evidence_types": ["visual"] + (["audio"] if related_audio else [])})
     if run:
-        windows = db.query(VideoActionWindow).filter_by(run_id=run.id).order_by(VideoActionWindow.timestamp_start).all()
+        windows = db.query(VideoActionWindow).filter_by(run_id=run.id, source_id=source_id).order_by(VideoActionWindow.timestamp_start).all()
         for window in windows:
             summary = json.loads(window.summary or "{}") if window.summary else {}
             entries.append({"kind": "action_window", "source_id": source_id, "window_id": window.id,
+                            "run_id": run.id, "frame_ids": [fid for fid in json.loads(window.frame_ids_json) if fid in candidate_by_frame],
                             "timestamp_start": window.timestamp_start, "timestamp_end": window.timestamp_end,
                             "transcript_segments": json.loads(window.transcript_json or "[]"),
                             "summary": summary, "comparison": json.loads(window.comparison_json or "{}"),
@@ -266,11 +277,11 @@ def evidence_timeline(source_id: int, db: Session=Depends(staff)):
                             "evidence_types": ["candidate_window"]})
     for sequence in sequences:
         entries.append({"source_id": source_id, "timestamp_start": sequence.timestamp_start, "timestamp_end": sequence.timestamp_end,
-                        "sequence": json.loads(sequence.evidence_json), "evidence_types": ["visual_sequence"]})
+                        "run_id": None, "legacy": True, "sequence": json.loads(sequence.evidence_json), "evidence_types": ["visual_sequence"]})
     for chunk in chunks:
         if chunk.start_seconds is not None:
             entries.append({"source_id": source_id, "timestamp_start": chunk.start_seconds, "timestamp_end": chunk.end_seconds or chunk.start_seconds,
-                            "audio_text": chunk.text, "reference": chunk.source_ref, "evidence_types": ["audio"]})
+                            "chunk_id": chunk.id, "audio_text": chunk.text, "reference": chunk.source_ref, "evidence_types": ["audio"]})
     return sorted(entries, key=lambda item: (item["timestamp_start"], item["timestamp_end"]))
 
 @app.get("/api/sources/{source_id}/frames/{frame_id}")
@@ -295,7 +306,7 @@ def knowledge_discovery(source_id: int, db: Session=Depends(staff)):
     questions = db.query(DiscoveryQuestion).filter_by(source_id=source_id).order_by(DiscoveryQuestion.timestamp_seconds, DiscoveryQuestion.id).all()
     knowledge = db.query(DecisionKnowledge).filter_by(source_id=source_id).order_by(DecisionKnowledge.timestamp_seconds).all()
     run = db.query(VideoPipelineRun).filter_by(source_id=source_id).order_by(VideoPipelineRun.id.desc()).first()
-    windows = db.query(VideoActionWindow).filter_by(run_id=run.id).order_by(VideoActionWindow.timestamp_start).all() if run else []
+    windows = db.query(VideoActionWindow).filter_by(run_id=run.id, source_id=source_id).order_by(VideoActionWindow.timestamp_start).all() if run else []
     comparisons = {item.window_id: item for item in db.query(SOPComparison).filter_by(run_id=run.id).all()} if run else {}
     video_questions = db.query(VideoExpertQuestion).filter_by(run_id=run.id).order_by(VideoExpertQuestion.timestamp_seconds, VideoExpertQuestion.id).all() if run else []
     proposals = db.query(SOPImprovementProposal).filter_by(source_id=source_id).order_by(SOPImprovementProposal.created_at.desc()).all()
@@ -501,7 +512,7 @@ def generate_video_expert_questions(source_id: int, db: Session=Depends(staff)):
     existing = db.query(VideoExpertQuestion).filter_by(run_id=run.id).count()
     if existing:
         return knowledge_discovery(source_id, db)
-    windows = db.query(VideoActionWindow).filter_by(run_id=run.id).order_by(VideoActionWindow.timestamp_start).all()
+    windows = db.query(VideoActionWindow).filter_by(run_id=run.id, source_id=source_id).order_by(VideoActionWindow.timestamp_start).all()
     def question_priority(window):
         summary = json.loads(window.summary or "{}") if window.summary else {}
         comparison = json.loads(window.comparison_json or "{}")
@@ -681,6 +692,8 @@ def synthesize_decision_knowledge(source_id: int, body: DecisionKnowledgeRequest
 def update_decision_knowledge(knowledge_id: int, body: DecisionKnowledgeUpdate, db: Session=Depends(staff)):
     item = db.get(DecisionKnowledge, knowledge_id)
     if not item: raise HTTPException(404, "Decision knowledge record not found.")
+    if is_note(item):
+        raise HTTPException(409, "Use the versioned decision note editor.")
     for field in ("context", "observed_cue", "interpretation", "decision", "action", "outcome", "exceptions", "limits"):
         setattr(item, field, getattr(body, field))
     item.verification_status = "expert_reviewed"
