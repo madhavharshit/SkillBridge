@@ -49,3 +49,73 @@ test('record filters preserve newest-first order and include historical saves wi
   assert.deepEqual(ids('missing'), []);
   assert.deepEqual(ids(''), [3, 2, 1]);
 });
+
+import { buildArLink, buildTrainingPayload, createClientSaveId, filterCertificates } from '../src/training.js';
+
+test('buildTrainingPayload uses server-verified custom quiz attempt and includes clientSaveId', () => {
+  const customProc = {
+    ...procedure,
+    assessment: { mode: 'procedure', quiz_id: 7, pass_score: 80, question_count: 2 },
+  };
+  const saveId = createClientSaveId();
+  assert.ok(saveId.length >= 8);
+  const partial = buildTrainingPayload({
+    procedure: customProc,
+    trainee: ' worker1 ',
+    reviewed: [0, 1],
+    stepIndex: 1,
+    assessment: customProc.assessment,
+    quizAnswers: { q1: 'a', q2: 'b' },
+    attempt: { attempt_id: 12, score: 50, passed: false },
+    clientSaveId: saveId,
+  });
+  assert.equal(partial.completed, false);
+  assert.equal(partial.quiz_score, 50);
+  assert.equal(partial.attempt_id, 12);
+  assert.equal(partial.client_save_id, saveId);
+
+  const done = buildTrainingPayload({
+    procedure: customProc,
+    trainee: 'worker1',
+    reviewed: [0, 1],
+    stepIndex: 1,
+    assessment: customProc.assessment,
+    quizAnswers: { q1: 'a', q2: 'c' },
+    attempt: { attempt_id: 13, score: 100, passed: true },
+    clientSaveId: saveId,
+  });
+  assert.equal(done.completed, true);
+  assert.equal(done.quiz_score, 100);
+});
+
+test('buildArLink uses URL fragments for /ar/ and HTTPS and includes station target metadata', () => {
+  const proc = {
+    ...procedure,
+    ar_config: {
+      target_name: 'Drill Station A',
+      target_file: 'DrillMachine.mind',
+      placement_hint: 'Upper guard card',
+    },
+  };
+  const prodLink = buildArLink('https://training.example.org/ar/', proc, 0, 2, 'Check guard', 'Wear goggles');
+  assert.ok(prodLink.startsWith('https://training.example.org/ar/#'));
+  const hashParams = new URLSearchParams(prodLink.split('#')[1]);
+  assert.equal(hashParams.get('stepNum'), '1');
+  assert.equal(hashParams.get('totalSteps'), '2');
+  assert.equal(hashParams.get('targetName'), 'Drill Station A');
+  assert.equal(hashParams.get('targetSrc'), 'DrillMachine.mind');
+
+  const devLink = buildArLink('http://localhost:8080/', proc, 1, 2, 'Step two', 'Caution');
+  assert.ok(devLink.startsWith('http://localhost:8080/?'));
+});
+
+test('filterCertificates filters by code, trainee, procedure and effective status', () => {
+  const certs = [
+    { certificate_code: 'SB-CERT-2026-AAAA1111', trainee_username: 'alice', procedure_id: 4, procedure_title: 'Lathe Setup', effective_status: 'active' },
+    { certificate_code: 'SB-CERT-2026-BBBB2222', trainee_username: 'bob', procedure_id: 4, procedure_title: 'Lathe Setup', effective_status: 'superseded' },
+    { certificate_code: 'SB-CERT-2026-CCCC3333', trainee_username: 'alice', procedure_id: 9, procedure_title: 'Card Check', effective_status: 'revoked' },
+  ];
+  assert.equal(filterCertificates(certs, '', 'active').length, 1);
+  assert.equal(filterCertificates(certs, 'BBBB2222', 'all')[0].trainee_username, 'bob');
+  assert.equal(filterCertificates(certs, 'alice', 'revoked').length, 1);
+});

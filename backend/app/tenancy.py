@@ -3,7 +3,8 @@ from sqlalchemy import event, inspect, select, text
 from sqlalchemy.orm import with_loader_criteria
 
 from .db import Base, SessionLocal
-from .models import Source, Procedure, TrainingProgress, ReviewEvent
+from .models import (Source, Procedure, TrainingProgress, ReviewEvent,
+                     ProcedureQuiz, QuizAttempt, TrainingCertificate)
 
 
 def upgrade(engine):
@@ -11,8 +12,14 @@ def upgrade(engine):
     additions = [
         ("sources", "org_id", "INTEGER REFERENCES organizations(id)"),
         ("procedures", "org_id", "INTEGER REFERENCES organizations(id)"),
+        ("procedures", "ar_config_json", "TEXT DEFAULT '{}'"),
         ("training_progress", "member_id", "INTEGER REFERENCES members(id)"),
         ("training_progress", "checkpoint", "TEXT"),
+        ("training_progress", "procedure_revision", "VARCHAR(64)"),
+        ("training_progress", "quiz_id", "INTEGER REFERENCES procedure_quizzes(id) ON DELETE SET NULL"),
+        ("training_progress", "attempt_id", "INTEGER REFERENCES quiz_attempts(id) ON DELETE SET NULL"),
+        ("training_progress", "client_save_id", "VARCHAR(64)"),
+        ("training_progress", "missed_concepts_json", "TEXT DEFAULT '[]'"),
     ]
     with engine.begin() as conn:
         if engine.dialect.name == "postgresql":
@@ -40,7 +47,7 @@ def isolate(query):
     procedure_ids = select(procedures.id).where(procedures.org_id == org).correlate(None)
     query.statement = query.statement.options(
         *(with_loader_criteria(cls, cls.org_id == org, include_aliases=True)
-          for cls in (Source, Procedure, ReviewEvent)),
+          for cls in (Source, Procedure, ReviewEvent, ProcedureQuiz, QuizAttempt, TrainingCertificate)),
         *(with_loader_criteria(cls, cls.source_id.in_(source_ids), include_aliases=True)
           for cls in children),
         with_loader_criteria(TrainingProgress, TrainingProgress.procedure_id.in_(procedure_ids)),
@@ -52,5 +59,5 @@ def set_owner(db, *_):
     org = db.info.get("org_id")
     if org is not None:
         for row in db.new:
-            if isinstance(row, (Source, Procedure, ReviewEvent)):
+            if isinstance(row, (Source, Procedure, ReviewEvent, ProcedureQuiz, QuizAttempt, TrainingCertificate)):
                 row.org_id = org

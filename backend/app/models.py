@@ -36,6 +36,7 @@ class Procedure(Base):
     source_id: Mapped[int | None] = mapped_column(ForeignKey("sources.id"), nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="draft", index=True)
     rejection_note: Mapped[str] = mapped_column(Text, default="")
+    ar_config_json: Mapped[str] = mapped_column(Text, default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, onupdate=now_utc)
 
@@ -45,6 +46,11 @@ class TrainingProgress(Base):
     checkpoint: Mapped[str | None] = mapped_column(Text)
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     procedure_id: Mapped[int] = mapped_column(ForeignKey("procedures.id", ondelete="CASCADE"), index=True)
+    procedure_revision: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    quiz_id: Mapped[int | None] = mapped_column(ForeignKey("procedure_quizzes.id", ondelete="SET NULL"), nullable=True)
+    attempt_id: Mapped[int | None] = mapped_column(ForeignKey("quiz_attempts.id", ondelete="SET NULL"), nullable=True)
+    client_save_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    missed_concepts_json: Mapped[str] = mapped_column(Text, default="[]")
     trainee_name: Mapped[str] = mapped_column(String(120), default="Demo Trainee")
     completed_steps: Mapped[int] = mapped_column(Integer, default=0)
     total_steps: Mapped[int] = mapped_column(Integer, default=0)
@@ -270,3 +276,61 @@ class ReviewEvent(Base):
     action: Mapped[str] = mapped_column(String(16))
     snapshot: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+
+
+class ProcedureQuiz(Base):
+    __tablename__ = "procedure_quizzes"
+    __table_args__ = (UniqueConstraint("procedure_id", "version", name="uq_procedure_quiz_version"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    org_id: Mapped[int | None] = mapped_column(ForeignKey("organizations.id"), index=True)
+    procedure_id: Mapped[int] = mapped_column(ForeignKey("procedures.id", ondelete="CASCADE"), index=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    procedure_revision: Mapped[str] = mapped_column(String(64), default="")
+    status: Mapped[str] = mapped_column(String(24), default="draft", index=True)
+    ai_generated: Mapped[bool] = mapped_column(Boolean, default=False)
+    pass_score: Mapped[int] = mapped_column(Integer, default=80)
+    language: Mapped[str] = mapped_column(String(8), default="en")
+    questions_json: Mapped[str] = mapped_column(Text, default="[]")
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("members.id"), nullable=True)
+    reviewed_by: Mapped[int | None] = mapped_column(ForeignKey("members.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, onupdate=now_utc)
+
+
+class QuizAttempt(Base):
+    __tablename__ = "quiz_attempts"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    org_id: Mapped[int | None] = mapped_column(ForeignKey("organizations.id"), index=True)
+    member_id: Mapped[int] = mapped_column(ForeignKey("members.id"), index=True)
+    procedure_id: Mapped[int] = mapped_column(ForeignKey("procedures.id", ondelete="CASCADE"), index=True)
+    procedure_revision: Mapped[str] = mapped_column(String(64), default="")
+    quiz_id: Mapped[int | None] = mapped_column(ForeignKey("procedure_quizzes.id", ondelete="SET NULL"), nullable=True)
+    answers_json: Mapped[str] = mapped_column(Text, default="{}")
+    results_json: Mapped[str] = mapped_column(Text, default="[]")
+    missed_concepts_json: Mapped[str] = mapped_column(Text, default="[]")
+    score: Mapped[int] = mapped_column(Integer, default=0)
+    pass_score: Mapped[int] = mapped_column(Integer, default=100)
+    passed: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+
+
+class TrainingCertificate(Base):
+    __tablename__ = "training_certificates"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    org_id: Mapped[int | None] = mapped_column(ForeignKey("organizations.id"), index=True)
+    certificate_code: Mapped[str] = mapped_column(String(32), unique=True, index=True)
+    member_id: Mapped[int] = mapped_column(ForeignKey("members.id"), index=True)
+    trainee_username: Mapped[str] = mapped_column(String(60))
+    organization_name: Mapped[str] = mapped_column(String(100), default="")
+    procedure_id: Mapped[int] = mapped_column(ForeignKey("procedures.id", ondelete="CASCADE"), index=True)
+    procedure_title: Mapped[str] = mapped_column(String(255))
+    procedure_revision: Mapped[str] = mapped_column(String(64))
+    progress_id: Mapped[int] = mapped_column(ForeignKey("training_progress.id", ondelete="CASCADE"), unique=True, index=True)
+    quiz_id: Mapped[int | None] = mapped_column(ForeignKey("procedure_quizzes.id", ondelete="SET NULL"), nullable=True)
+    score: Mapped[int] = mapped_column(Integer, default=0)
+    pass_score: Mapped[int] = mapped_column(Integer, default=100)
+    status: Mapped[str] = mapped_column(String(24), default="active", index=True)
+    revoked_reason: Mapped[str] = mapped_column(Text, default="")
+    revoked_by: Mapped[int | None] = mapped_column(ForeignKey("members.id"), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)

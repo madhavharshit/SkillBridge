@@ -3,29 +3,50 @@ import { ActivityIndicator, Keyboard, ScrollView, StyleSheet, Text, TextInput, T
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 const API = (process.env.EXPO_PUBLIC_API_URL || 'http://localhost:8000').replace(/\/$/, '');
+const REQUEST_TIMEOUT_MS = 20000;
 
-async function request(path, payload, token) {
+async function request(path, payload, token, methodOverride) {
   if (!__DEV__ && !API.startsWith('https://')) {
     throw new Error('Configure an HTTPS API address for this release.');
   }
-  const response = await fetch(API + path, {
-    credentials: 'omit',
-    method: payload ? 'POST' : 'GET',
-    headers: {
-      'X-SkillBridge': 'mobile',
-      ...(token && { Authorization: 'Bearer ' + token }),
-      ...(payload && { 'Content-Type': 'application/json' }),
-    },
-    body: payload ? JSON.stringify(payload) : undefined,
-  });
-  const body = await response.json();
-  if (!response.ok) {
-    const detail = Array.isArray(body.detail) ? body.detail.map((issue) => issue.msg).join(' ') : body.detail;
-    const error = new Error(detail || 'API request failed');
-    error.status = response.status;
-    throw error;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS) : null;
+  try {
+    const method = methodOverride || (payload !== undefined ? 'POST' : 'GET');
+    const response = await fetch(API + path, {
+      credentials: 'omit',
+      method,
+      signal: controller?.signal,
+      headers: {
+        'X-SkillBridge': 'mobile',
+        ...(token && { Authorization: 'Bearer ' + token }),
+        ...(payload !== undefined && { 'Content-Type': 'application/json' }),
+      },
+      body: payload !== undefined ? JSON.stringify(payload) : undefined,
+    });
+    const raw = await response.text();
+    let body = {};
+    try { body = raw ? JSON.parse(raw) : {}; } catch { body = { detail: raw }; }
+    if (!response.ok) {
+      const detail = Array.isArray(body.detail) ? body.detail.map((issue) => issue.msg).join(' ') : body.detail;
+      const error = new Error(
+        response.status === 429 ? 'Too many requests. Wait a minute and try again.'
+          : (detail || `API request failed (${response.status})`)
+      );
+      error.status = response.status;
+      throw error;
+    }
+    return body;
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      const timeoutError = new Error('The server took too long to respond. Check network connectivity and try again.');
+      timeoutError.isTimeout = true;
+      throw timeoutError;
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  return body;
 }
 
 export default function Access({ Library }) {
@@ -36,36 +57,44 @@ export default function Access({ Library }) {
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+
   async function signIn() {
     if (busy || !organization.trim() || !username.trim() || !password) return;
     Keyboard.dismiss();
     setBusy(true);
     setError('');
     try {
-      const user = await request('/api/auth/login', { organization: organization.trim(), username: username.trim(), password });
+      const user = await request('/api/auth/login', {
+        organization: organization.trim(),
+        username: username.trim(),
+        password,
+      });
       if (!user.token) throw new Error('The server did not issue a mobile session.');
       setPassword('');
       setSession(user);
     } catch (err) { setError(err.message); }
     finally { setBusy(false); }
   }
-  async function authorized(path, payload) {
-    try { return await request(path, payload, session.token); }
+
+  async function authorized(path, payload, method) {
+    try { return await request(path, payload, session.token, method); }
     catch (err) {
       if (err.status === 401) {
-        setSession((current) => current === session ? null : current);
+        setSession((current) => (current === session ? null : current));
         setError('Your session ended. Please sign in again.');
       }
       throw err;
     }
   }
+
   async function logout() {
     setBusy(true);
     try { await authorized('/api/auth/logout', {}); }
-    catch (err) { setError('Signed out on this phone. Server session revocation could not be confirmed.'); }
+    catch { setError('Signed out on this phone. Server session revocation could not be confirmed.'); }
     finally { setSession(null); setBusy(false); }
   }
-  if (session) return <Library user={session} get={authorized} post={authorized} logout={logout}/>;
+
+  if (session) return <Library user={session} get={(p) => authorized(p)} post={(p, body) => authorized(p, body, 'POST')} logout={logout}/>;
   return <SafeAreaView style={styles.root}>
     <ScrollView contentContainerStyle={styles.body} automaticallyAdjustKeyboardInsets keyboardShouldPersistTaps="handled">
       <Text style={styles.brand}>SKILLBRIDGE AR</Text>

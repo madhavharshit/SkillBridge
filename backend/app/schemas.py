@@ -31,6 +31,7 @@ class ProcedureUpdate(ProcedureRevision):
     tools: list[str] = []
     warnings: list[str] = []
     steps: list[ProcedureStep] = []
+    ar_config: dict | None = None
 
 class ReviewRequest(ProcedureRevision):
     action: str
@@ -41,11 +42,14 @@ class ProgressRequest(ProcedureRevision):
     trainee_name: str = Field(default="Demo Trainee", min_length=1, max_length=120)
     completed_steps: int = Field(default=0, ge=0)
     total_steps: int | None = Field(default=None, ge=1)
-    quiz_score: int = Field(default=0, ge=0, le=100)
+    quiz_score: int | None = Field(default=None, ge=0, le=100)
     completed: bool = False
     reviewed_indices: list[int] | None = None
     step_index: int = 0
     answer: Literal["escalate", "guess", "skip"] | None = None
+    quiz_answers: dict[str, str] | None = None
+    attempt_id: int | None = Field(default=None, gt=0)
+    client_save_id: str | None = Field(default=None, min_length=4, max_length=64)
 
     @field_validator("trainee_name", mode="before")
     @classmethod

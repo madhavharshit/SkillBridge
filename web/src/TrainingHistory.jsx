@@ -61,7 +61,7 @@ export default function TrainingHistory({ records, procedures, loading, onRefres
             <td data-label="Quiz score">{record.quiz_score}%</td>
             <td data-label="Status"><span className={`status ${record.completed ? 'status-approved' : 'status-draft'}`}>
               {record.completed ? 'Completed' : 'In progress'}
-            </span></td>
+            </span>{record.certificate_code && <small>{record.certificate_code}</small>}</td>
             <td data-label="Saved"><SavedAt value={record.created_at}/></td>
           </tr>
         ))}</tbody>

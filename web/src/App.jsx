@@ -2,9 +2,12 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Answer, StepPassage, DraftControls } from './Evidence.jsx';
 import { askPayload, draftPath } from './evidence.js';
 import TrainingHistory from './TrainingHistory.jsx';
-import { answers, correctAnswer, progressPayload } from './training.js';
+import { answers, buildArLink, buildTrainingPayload, createClientSaveId } from './training.js';
+import QuizEditor, { ArConfigEditor } from './QuizEditor.jsx';
+import AssessmentRunner from './AssessmentRunner.jsx';
+import CertificatePanel, { CertificateModal, TrainingDashboardSummary } from './Certificates.jsx';
 import {
-  Activity, ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, BrainCircuit,
+  Activity, ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, Award, BookOpen, BrainCircuit,
   Check, CheckCircle2, CircleHelp, ClipboardCheck, Clock3,
   FileText, Gauge, LayoutDashboard, Menu, Play, Plus, Search, ShieldAlert,
   ShieldCheck, Smartphone, Upload, Video, X, XCircle, Wrench
@@ -47,6 +50,12 @@ const procedureEditor = (procedure) => ({
   toolsText: (procedure.tools || []).map(displayValue).filter(Boolean).join('\n'),
   warningsText: (procedure.warnings || []).map(displayValue).filter(Boolean).join('\n'),
   steps: (procedure.steps || []).map((step) => ({ ...step })),
+  ar_config: procedure.ar_config ? { ...procedure.ar_config } : {
+    target_name: 'Training Station Target',
+    target_file: 'DrillMachine.mind',
+    placement_hint: 'Point the camera at the printed station marker.',
+    fallback_note: 'If camera tracking is unavailable, switch to step-card view or return to the training screen.',
+  },
 });
 const clock = (seconds) => `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
 
@@ -63,6 +72,9 @@ function Workspace({ user, onUser }) {
   const [sources, setSources] = useState([]);
   const [procedures, setProcedures] = useState([]);
   const [progress, setProgress] = useState([]);
+  const [certificates, setCertificates] = useState([]);
+  const [dashboard, setDashboard] = useState(null);
+  const [earnedCertificate, setEarnedCertificate] = useState(null);
   const [question, setQuestion] = useState('');
   const [answer, setAnswer] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -82,14 +94,17 @@ function Workspace({ user, onUser }) {
   const refresh = async () => {
     setLoading(true);
     try {
-      const [sourceRows, procedureRows, progressRows, library] = await Promise.all([
+      const [sourceRows, procedureRows, progressRows, library, certRows, dash] = await Promise.all([
         learner ? [] : request('/api/sources'), learner ? [] : request('/api/procedures'),
         request('/api/training/progress'), request('/api/training/procedures'),
+        request('/api/training/certificates'), request('/api/training/dashboard'),
       ]);
       setSources(sourceRows);
       setApproved(library);
       setProcedures(procedureRows);
       setProgress(progressRows);
+      setCertificates(certRows);
+      setDashboard(dash);
       setError('');
       setErrorKind('connectivity');
     } catch (err) {
@@ -154,6 +169,7 @@ function Workspace({ user, onUser }) {
         title: edit.title, description: edit.description,
         tools: splitLines(edit.toolsText), warnings: splitLines(edit.warningsText),
         steps: edit.steps.map(({ instruction, timestamp, source_ref, evidence_type }) => ({ instruction, timestamp: timestamp || null, source_ref: source_ref || null, evidence_type: evidence_type || 'verification_required' })),
+        ar_config: edit.ar_config,
       }),
     });
     chooseProcedure(result); setNotice('Changes saved. The procedure still requires expert approval.');
@@ -166,12 +182,18 @@ function Workspace({ user, onUser }) {
     setNotice(action === 'approve' ? 'Procedure approved and published to training.' : 'Procedure rejected. Revise it before requesting another review.');
   });
 
-  const saveProgress = (payload) => act(async () => {
-    const saved = await request('/api/training/progress', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+  const saveProgress = async (payload) => {
+    let savedRecord = null;
+    await act(async () => {
+      const saved = await request('/api/training/progress', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+      });
+      savedRecord = saved;
+      if (saved.certificate) setEarnedCertificate(saved.certificate);
+      setNotice(`Record #${saved.id} saved for ${saved.trainee_name}. ${saved.completed_steps}/${saved.total_steps} steps · Quiz ${saved.quiz_score}% · ${saved.completed ? 'Completed' : 'In progress'}${saved.certificate ? ` · Certificate ${saved.certificate.certificate_code}` : ''}`);
     });
-    setNotice(`Record #${saved.id} saved for ${saved.trainee_name}. ${saved.completed_steps}/${saved.total_steps} steps · Quiz ${saved.quiz_score}% · ${saved.completed ? 'Completed' : 'In progress'}`);
-  });
+    return savedRecord;
+  };
 
   const currentTraining = approved.find((item) => item.id === selected?.id && item.updated_at === selected.updated_at);
   const drafts = procedures.filter((procedure) => procedure.status === 'draft');
@@ -221,18 +243,21 @@ function Workspace({ user, onUser }) {
         {error && <div className={`message message-error message-${errorKind}`} role="alert"><XCircle size={17}/><span>{errorKind === 'evidence' && <strong>Evidence check: </strong>}{error}</span><button onClick={refresh}>Refresh data</button></div>}
         {notice && <div className="message message-success" role="status"><CheckCircle2 size={17}/><span>{notice}</span><button aria-label="Dismiss message" onClick={() => setNotice('')}><X size={16}/></button></div>}
 
-        {tab === 'overview' && <Overview sources={sources} procedures={procedures} approved={approved} progress={progress} onRefresh={refresh} loading={loading} onNavigate={setTab} onChoose={chooseProcedure}/>}
+        {tab === 'overview' && <Overview sources={sources} procedures={procedures} approved={approved} progress={progress} certificates={certificates} dashboard={dashboard} user={user} onRefresh={refresh} loading={loading} onNavigate={setTab} onChoose={chooseProcedure}/>}
         {tab === 'knowledge' && <Knowledge sources={sources} busy={busy} loading={loading} onUpload={upload} onDraft={createDraft} transcript={transcriptDiagnostic} onInspect={id => { setVideoId(String(id)); setTab('discovery'); }}/>}
         {tab === 'ask' && <Assistant question={question} setQuestion={setQuestion} answer={answer} sourceType={sourceType} setSourceType={setSourceType} language={language} setLanguage={setLanguage} busy={busy} sources={sources} sourceId={askSource} setSourceId={setAskSource} clear={() => setAnswer(null)} onAsk={ask}/>}
-        {tab === 'review' && <Review video={sources.some(s => s.id === selected?.source_id && s.source_type === 'video')} procedures={filteredProcedures} selected={selected} edit={edit} setEdit={setEdit} search={search} setSearch={setSearch} status={procedureFilter} setStatus={setProcedureFilter} busy={busy} onChoose={chooseProcedure} onSave={saveProcedure} onReview={review}/>}
+        {tab === 'review' && <Review language={language} video={sources.some(s => s.id === selected?.source_id && s.source_type === 'video')} procedures={filteredProcedures} selected={selected} edit={edit} setEdit={setEdit} search={search} setSearch={setSearch} status={procedureFilter} setStatus={setProcedureFilter} busy={busy} onChoose={chooseProcedure} onSave={saveProcedure} onReview={review}/>}
         {tab === 'discovery' && <VideoAnalysisWorkspace key={videoId} sourceId={videoId} setSourceId={setVideoId} sources={sources.filter((source) => source.source_type === 'video')} onDraft={createDraft} externalBusy={busy} onOpenProcedure={(procedure) => { chooseProcedure(procedure); setTab('review'); }}/>}
         {tab === 'account' && <Account user={user} onUser={onUser}/>}
+        {tab === 'training' && learner && <TrainingDashboardSummary dashboard={dashboard} loading={loading}/>}
+        {tab === 'training' && learner && <CertificatePanel certificates={certificates} loading={loading} onRefresh={refresh} user={user}/>}
         {tab === 'training' && learner && <TrainingHistory records={progress} procedures={approved} loading={loading} onRefresh={refresh}/>}
         {tab === 'training' && <TrainingLibrary procedures={approved} loading={loading} search={search} setSearch={setSearch} onOpen={(procedure) => { chooseProcedure(procedure); setTab('trainingdetail'); }}/>}
         {tab === 'trainingdetail' && (currentTraining
-          ? <TrainingDetail trainee={user.username} key={selected.id} procedure={currentTraining} busy={busy} onSave={saveProgress}/>
+          ? <TrainingDetail trainee={user.username} key={`${selected.id}-${selected.updated_at}`} procedure={currentTraining} busy={busy} onSave={saveProgress} onOpenCertificate={setEarnedCertificate}/>
           : <EmptyState title="Procedure changed or withdrawn" text="Reopen the latest approved instructions in the training library."
               action={<button className="button button-outline" onClick={() => setTab('training')}>Training library</button>}/>)}
+        <CertificateModal cert={earnedCertificate} onClose={() => setEarnedCertificate(null)} isAdmin={user.role === 'admin'} onRevoked={(updated) => { setEarnedCertificate(updated); refresh(); }}/>
         <footer className="footer"><span>SKILLBRIDGE AR <i>•</i> KNOWLEDGE CONTINUITY</span><span>Training instructions require local expert verification.</span></footer>
       </div>
     </main>
@@ -244,7 +269,7 @@ function SectionHeading({ title, detail, action }) { return <div className="sect
 function EmptyState({ icon: Icon = FileText, title, text, action }) { return <div className="empty-state"><span className="empty-icon"><Icon size={19}/></span><strong>{title}</strong><p>{text}</p>{action}</div>; }
 function Status({ value }) { return <span className={`status status-${value}`}>{value}</span>; }
 
-function Overview({ sources, procedures, approved, progress, onRefresh, loading, onNavigate, onChoose }) {
+function Overview({ sources, procedures, approved, progress, certificates, dashboard, user, onRefresh, loading, onNavigate, onChoose }) {
   const recentProcedures = procedures.slice(0, 5);
   return <>
     <section className="command-banner">
@@ -269,6 +294,8 @@ function Overview({ sources, procedures, approved, progress, onRefresh, loading,
       <section className="surface"><SectionHeading title="Procedure activity" detail="Latest drafts and approved SOPs" action={<button className="text-action" onClick={() => onNavigate('review')}>Review queue <ArrowRight size={14}/></button>}/>
         {loading ? <SkeletonRows/> : recentProcedures.length ? <div className="data-list">{recentProcedures.map((procedure) => <button className="data-row procedure-row" key={procedure.id} onClick={() => { onChoose(procedure); onNavigate(procedure.status === 'approved' ? 'training' : 'review'); }}><span className="procedure-mark">{procedure.status === 'approved' ? <BookOpen size={16}/> : <ClipboardCheck size={16}/>}</span><span className="row-content"><strong>{procedure.title}</strong><small>{procedure.steps?.length || 0} steps <i>·</i> SOP {procedure.id}</small></span><Status value={procedure.status}/></button>)}</div> : <EmptyState icon={ClipboardCheck} title="No procedures in the workflow" text="Generate a draft from an indexed source, then review it here." action={<button className="button button-outline" onClick={() => onNavigate('knowledge')}>Browse sources <ArrowRight size={14}/></button>}/>}</section>
     </div>
+    <TrainingDashboardSummary dashboard={dashboard} loading={loading}/>
+    <CertificatePanel certificates={certificates} loading={loading} onRefresh={onRefresh} user={user}/>
     <TrainingHistory records={progress} procedures={procedures} loading={loading} onRefresh={onRefresh}/>
   </>;
 }
@@ -473,7 +500,7 @@ function Assistant({ question, setQuestion, answer, sourceType, setSourceType, l
   </>;
 }
 
-function Review({ video, procedures, selected, edit, setEdit, search, setSearch, status, setStatus, busy, onChoose, onSave, onReview }) {
+function Review({ language, video, procedures, selected, edit, setEdit, search, setSearch, status, setStatus, busy, onChoose, onSave, onReview }) {
   const updateStep = (index, key, value) => setEdit((state) => ({ ...state, steps: state.steps.map((step, stepIndex) => stepIndex === index ? { ...step, [key]: value } : step) }));
   const dirty = selected && edit && JSON.stringify(procedureEditor(selected)) !== JSON.stringify(edit);
   const changeReview = (action) => {
@@ -497,8 +524,10 @@ function Review({ video, procedures, selected, edit, setEdit, search, setSearch,
       <div className="steps-editor">{edit.steps.map((step, index) => <div className="edit-step" key={`${selected.id}-${index}`}><span className="step-index">{String(index + 1).padStart(2, '0')}</span><div className="step-edit-fields"><label className="sr-only" htmlFor={`step-${index}`}>Step {index + 1} instruction</label><textarea id={`step-${index}`} rows="2" value={step.instruction || ''} onChange={(event) => updateStep(index, 'instruction', event.target.value)} placeholder="Enter the reviewed instruction"/><div className="step-source-fields"><label>Source reference<input value={step.source_ref || ''} onChange={(event) => updateStep(index, 'source_ref', event.target.value || null)} placeholder="Manual page or video reference"/></label><label>Timestamp<input value={step.timestamp || ''} onChange={(event) => updateStep(index, 'timestamp', event.target.value || null)} placeholder="e.g. 01:24"/></label></div><label className="evidence-kind">Evidence classification<select value={step.evidence_type || 'verification_required'} onChange={(event) => updateStep(index, 'evidence_type', event.target.value)}><option value="source_supported">Source supported</option><option value="visual_observation">Visual observation</option><option value="expert_confirmed">Expert confirmed</option><option value="approved_sop_reference">Approved SOP reference</option><option value="ai_inferred">AI inferred</option><option value="verification_required">Verification required</option></select></label>
         <StepPassage key={JSON.stringify([selected.source_id, step.source_ref])} sourceId={selected.source_id} reference={step.source_ref}/>
       </div><button className="icon-button remove-step" aria-label={`Remove step ${index + 1}`} onClick={() => setEdit((state) => ({ ...state, steps: state.steps.filter((_, stepIndex) => stepIndex !== index) }))}><X size={15}/></button></div>)}{edit.steps.length === 0 && <p className="no-steps">Add a step after checking the source material.</p>}</div>
+      <ArConfigEditor value={edit.ar_config} onChange={(ar_config) => setEdit({ ...edit, ar_config })}/>
       {dirty && <p role="status" className="review-hint">Save your edits before approving or rejecting this procedure.</p>}
       <div className="editor-actions"><button className="button button-outline" onClick={onSave} disabled={busy || !dirty || !edit.title.trim()}>{busy ? <span className="spinner"/> : <Check size={15}/>} Save changes</button><span className="action-spacer"/>{selected.status !== 'approved' && <button className="button button-danger-outline" onClick={() => changeReview('reject')} disabled={busy || dirty}><XCircle size={15}/> Reject</button>}<button className="button button-primary" onClick={() => changeReview('approve')} disabled={busy || dirty || !edit.title.trim() || selected.status === 'approved' || !edit.steps.length || edit.steps.some((step) => !step.instruction?.trim())}><ShieldCheck size={16}/> Approve & publish</button></div>
+      <QuizEditor key={`${selected.id}-${selected.updated_at}`} procedure={selected} language={language} externalBusy={busy}/>
     </> : <EmptyState icon={ClipboardCheck} title="Select a procedure to review" text="Drafts, approved procedures, and rejected items are listed here."/>}</section></div>
   </>;
 }
@@ -506,38 +535,88 @@ function Review({ video, procedures, selected, edit, setEdit, search, setSearch,
 function TrainingLibrary({ procedures, loading, search, setSearch, onOpen }) {
   const list = procedures.filter((item) => `${item.title} ${item.description}`.toLowerCase().includes(search.toLowerCase()));
   return <>
-    <PageIntro title="Guidance that has passed expert review." text="Only approved procedures are available to learners. Open a procedure to work through its steps, confirm understanding, and launch AR guidance."/>
+    <PageIntro title="Guidance that has passed expert review." text="Only approved procedures are available to learners. Open a procedure to work through its steps, complete the knowledge check, earn a completion record, and launch AR guidance."/>
     <div className="library-toolbar"><label className="search-field"><Search size={16}/><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search approved procedures" aria-label="Search approved procedures"/></label><span><ShieldCheck size={15}/> {procedures.length} approved</span></div>
-    {loading ? <div className="surface"><SkeletonRows/></div> : list.length ? <div className="training-list">{list.map((procedure) => <article className="training-record" key={procedure.id}><div className="training-record-main"><div className="training-record-meta"><Status value="approved"/><span>SOP {procedure.id}</span></div><h2>{procedure.title}</h2><p>{procedure.description}</p><div className="procedure-facts"><span><ClipboardCheck size={14}/>{procedure.steps?.length || 0} steps</span><span><Wrench size={14}/>{procedure.tools?.length || 0} tools</span><span><ShieldAlert size={14}/>{procedure.warnings?.length || 0} safety notes</span></div></div><button className="button button-outline" onClick={() => onOpen(procedure)}>{procedure.checkpoint ? "Resume training" : "Open training"} <ArrowRight size={15}/></button></article>)}</div> : <section className="surface"><EmptyState icon={BookOpen} title={procedures.length ? 'No matching procedures' : 'No approved procedures yet'} text={procedures.length ? 'Try a different title or description.' : 'Reviewed and approved procedures will appear here for learners.'}/></section>}
+    {loading ? <div className="surface"><SkeletonRows/></div> : list.length ? <div className="training-list">{list.map((procedure) => <article className="training-record" key={procedure.id}><div className="training-record-main"><div className="training-record-meta"><Status value="approved"/><span>SOP {procedure.id}</span>{procedure.completion?.completed_current_revision && <span className="meta-pill good"><Award size={12}/> Completed · {procedure.completion.latest_certificate_code}</span>}{procedure.completion?.needs_retraining && <span className="meta-pill warn"><ShieldAlert size={12}/> New revision — retraining needed</span>}</div><h2>{procedure.title}</h2><p>{procedure.description}</p><div className="procedure-facts"><span><ClipboardCheck size={14}/>{procedure.steps?.length || 0} steps</span><span><Wrench size={14}/>{procedure.tools?.length || 0} tools</span><span><ShieldAlert size={14}/>{procedure.warnings?.length || 0} safety notes</span><span><Gauge size={14}/>{procedure.assessment?.mode === 'procedure' ? `${procedure.assessment.question_count} quiz questions (≥${procedure.assessment.pass_score}%)` : 'Escalation check'}</span></div></div><button className="button button-outline" onClick={() => onOpen(procedure)}>{procedure.checkpoint ? "Resume training" : procedure.completion?.needs_retraining ? "Retrain now" : "Open training"} <ArrowRight size={15}/></button></article>)}</div> : <section className="surface"><EmptyState icon={BookOpen} title={procedures.length ? 'No matching procedures' : 'No approved procedures yet'} text={procedures.length ? 'Try a different title or description.' : 'Reviewed and approved procedures will appear here for learners.'}/></section>}
   </>;
 }
 
-function TrainingDetail({ procedure, trainee, busy, onSave }) {
+function TrainingDetail({ procedure, trainee, busy, onSave, onOpenCertificate }) {
   const saved = procedure.checkpoint;
   const [index, setIndex] = useState(saved?.step ?? 0);
   const [checked, setChecked] = useState(saved?.reviewed ?? []);
-  const [quiz, setQuiz] = useState(answers[saved?.answer] || '');
-  const [submitted, setSubmitted] = useState(Boolean(saved?.answer));
-  const payload = progressPayload(procedure, trainee, checked, quiz, submitted, index);
+  const [quizAnswers, setQuizAnswers] = useState(saved?.quiz_answers || {});
+  const [attempt, setAttempt] = useState(null);
+  const [legacyChoice, setLegacyChoice] = useState(answers[saved?.answer] || '');
+  const [legacySubmitted, setLegacySubmitted] = useState(Boolean(saved?.answer));
+  const [lastCert, setLastCert] = useState(null);
+  const saveIdRef = useRef(createClientSaveId());
+
+  const resetSaveId = () => { saveIdRef.current = createClientSaveId(); };
   const steps = procedure.steps || [];
   const current = steps[index];
   const percent = steps.length ? Math.round((checked.length / steps.length) * 100) : 0;
-  const arLink = `${AR_URL}${AR_URL === '/ar/' ? '#' : '?'}title=${encodeURIComponent(procedure.title)}&step=${encodeURIComponent(current?.instruction || 'Follow the approved procedure.')}&warning=${encodeURIComponent(displayValue(procedure.warnings?.[0]) || 'Follow site safety requirements.')}`;
+  const payload = buildTrainingPayload({
+    procedure,
+    trainee,
+    reviewed: checked,
+    stepIndex: index,
+    assessment: procedure.assessment,
+    quizAnswers,
+    attempt,
+    legacyAnswer: legacyChoice,
+    legacySubmitted,
+    clientSaveId: saveIdRef.current,
+  });
+  const arLink = buildArLink(
+    AR_URL,
+    procedure,
+    index,
+    steps.length,
+    current?.instruction || 'Follow the approved procedure.',
+    displayValue(procedure.warnings?.[0]) || 'Follow site safety requirements.',
+  );
+
+  const handleSave = async () => {
+    const result = await onSave(payload);
+    if (result) {
+      if (result.certificate) setLastCert(result.certificate);
+      resetSaveId();
+    }
+  };
+
   return <div className="training-detail"><div className="training-detail-title"><div><span className="status status-approved">APPROVED PROCEDURE</span><h2>{procedure.title}</h2><p>{procedure.description}</p></div><span className="detail-id">SOP {procedure.id}</span></div>
+    {procedure.completion?.needs_retraining && <div className="review-callout"><ShieldAlert size={16}/><span>This procedure was updated after your previous completion. Complete all steps and the assessment to earn a current completion record.</span></div>}
+    {lastCert && <div className="cert-earned-banner" role="status">
+      <div><Award size={18}/><span><strong>Completion record issued:</strong> <code>{lastCert.certificate_code}</code> · Score {lastCert.score}%</span></div>
+      <button type="button" className="button button-outline button-small" onClick={() => onOpenCertificate?.(lastCert)}>View / print certificate</button>
+    </div>}
     <div className="training-detail-grid"><section className="surface instruction-panel"><div className="step-overview"><div><span className="overline">CURRENT INSTRUCTION</span><strong>Step {steps.length ? index + 1 : 0} <i>/</i> {steps.length}</strong></div><div className="progress-copy">{percent}% reviewed</div></div><div className="progress-track"><span style={{ width: `${percent}%` }}/></div>
       {current ? <div className="active-instruction"><span className="active-step-num">{String(index + 1).padStart(2, '0')}</span><div><span className="overline">INSTRUCTION · {(current.evidence_type || 'verification_required').replaceAll('_', ' ').toUpperCase()}</span><p>{current.instruction}</p>{(current.timestamp || current.source_ref) && <div className="instruction-source"><FileText size={14}/><span>{current.source_ref || 'Source reference'}{current.timestamp ? ` · ${current.timestamp}` : ''}</span></div>}</div></div> : <EmptyState title="No procedure steps" text="Return to the review studio to check this procedure."/>}
-      <label className="training-check"><input type="checkbox" checked={checked.includes(index)} disabled={!current} onChange={(event) => setChecked(event.target.checked ? [...checked, index] : checked.filter((value) => value !== index))}/><span className="fake-check"><Check size={13}/></span>I have reviewed this instruction</label>
+      <label className="training-check"><input type="checkbox" checked={checked.includes(index)} disabled={!current} onChange={(event) => { resetSaveId(); setChecked(event.target.checked ? [...checked, index] : checked.filter((value) => value !== index)); }}/><span className="fake-check"><Check size={13}/></span>I have reviewed this instruction</label>
       <div className="step-navigation"><button className="button button-outline" disabled={index === 0} onClick={() => setIndex(index - 1)}><ArrowLeft size={15}/> Previous</button><span>{checked.length} of {steps.length} steps reviewed</span><button className="button button-dark" disabled={index >= steps.length - 1} onClick={() => setIndex(index + 1)}>Next step <ArrowRight size={15}/></button></div>
-      <a className="ar-launch" href={arLink} target="_blank" rel="noreferrer"><span className="ar-launch-icon"><Smartphone size={19}/></span><span><strong>Open AR guidance</strong><small>View the active step in the configured AR experience</small></span><ArrowUpRight size={17}/></a>
+      <a className="ar-launch" href={arLink} target="_blank" rel="noreferrer"><span className="ar-launch-icon"><Smartphone size={19}/></span><span><strong>Open AR guidance · {procedure.ar_config?.target_name || 'Station target'}</strong><small>{procedure.ar_config?.placement_hint || 'View the active step in the configured AR experience'}</small></span><ArrowUpRight size={17}/></a>
     </section>
     <aside className="training-aside"><section className="surface aside-section"><div className="aside-title"><Wrench size={16}/><h3>Required tools</h3></div>{procedure.tools?.length ? <ul className="plain-list">{procedure.tools.map((tool, item) => <li key={item}>{displayValue(tool)}</li>)}</ul> : <p className="aside-empty">No tools listed.</p>}</section>
       <section className="surface aside-section safety-section"><div className="aside-title"><ShieldAlert size={16}/><h3>Safety notes</h3></div>{procedure.warnings?.length ? <ul className="plain-list">{procedure.warnings.map((warning, item) => <li key={item}>{displayValue(warning)}</li>)}</ul> : <p className="aside-empty">No additional notes listed. Follow local safety requirements.</p>}<small>Stop and ask an expert if conditions differ from this approved procedure.</small></section>
-      <section className="surface aside-section quiz-section"><div className="aside-title"><Gauge size={16}/><h3>Knowledge check</h3></div><p>If an instruction is unclear or the observed condition differs, what should you do?</p>{Object.values(answers).map((option) => <label className={`quiz-choice ${quiz === option ? 'selected' : ''}`} key={option}><input type="radio" name="quiz" value={option} checked={quiz === option} onChange={() => { setQuiz(option); setSubmitted(false); }}/>{option}</label>)}{submitted && <div className={`quiz-feedback ${quiz === correctAnswer ? 'correct' : 'incorrect'}`}>{quiz === correctAnswer ? 'Correct. Follow the site escalation process.' : 'Review the procedure and consult an expert when uncertain.'}</div>}{submitted ? null : <button className="text-action" disabled={!quiz} onClick={() => setSubmitted(true)}>Check answer <ArrowRight size={14}/></button>}</section>
+      <AssessmentRunner
+        procedure={procedure}
+        quizAnswers={quizAnswers}
+        setQuizAnswers={(next) => { resetSaveId(); setQuizAnswers(next); }}
+        attempt={attempt}
+        setAttempt={(next) => { resetSaveId(); setAttempt(next); }}
+        legacyChoice={legacyChoice}
+        setLegacyChoice={(next) => { resetSaveId(); setLegacyChoice(next); }}
+        legacySubmitted={legacySubmitted}
+        setLegacySubmitted={setLegacySubmitted}
+        onJumpStep={(stepIdx) => setIndex(stepIdx)}
+        disabled={busy}
+      />
       <p className="save-hint">Saving as <strong>{trainee}</strong> · visible to your reviewers</p>
       <p className="save-hint" aria-live="polite">{payload.completed
-        ? 'Ready to save as completed.'
-        : 'Saving will record partial progress. Review every step and pass the knowledge check to complete training.'}</p>
-      <button className="button button-primary save-progress" disabled={busy || !steps.length} onClick={() => onSave(payload)}>
+        ? 'Ready to save as completed and issue your completion record.'
+        : 'Saving will record partial progress for cross-device resume. Review every step and pass the knowledge check to complete training.'}</p>
+      <button className="button button-primary save-progress" disabled={busy || !steps.length} onClick={handleSave}>
         {busy ? <><span className="spinner"/> Saving…</> : <><CheckCircle2 size={16}/> Save training progress</>}
       </button>
     </aside></div>

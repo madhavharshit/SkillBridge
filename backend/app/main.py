@@ -38,6 +38,22 @@ from .transcription import transcribe_video
 from .source_evidence import load_source_excerpts
 from .video_jobs import start_video_analysis
 from .video_notes import router as video_notes, is_note
+from .training import (
+    router as training_router,
+    parse_ar_config,
+    normalize_ar_config,
+    get_active_quiz,
+    quiz_for_learner,
+    grade_quiz_submission,
+    issue_certificate,
+    certificate_out,
+    learner_completion_summary,
+    sync_quiz_on_procedure_edit,
+    sync_quiz_on_procedure_approve,
+    revision_key,
+    LEGACY_QUESTION_ID,
+)
+from .models import QuizAttempt, TrainingCertificate
 from .config import STORAGE_DIR, VISION_MODEL, OLLAMA_MODEL
 from . import config as app_config
 
@@ -46,10 +62,11 @@ logger = logging.getLogger(__name__)
 # In production only the one-shot migration service has schema privileges.
 if not app_config.PRODUCTION:
     upgrade(engine)
-app = FastAPI(title="SkillBridge AR API", version="0.3.0",
+app = FastAPI(title="SkillBridge AR API", version="0.4.0",
               openapi_url=None if app_config.PRODUCTION else "/openapi.json")
 app.include_router(router)
 app.include_router(video_notes)
+app.include_router(training_router)
 
 
 @app.exception_handler(RequestValidationError)
@@ -115,7 +132,7 @@ def load_index():
 
 def source_out(s): return {"id":s.id,"source_type":s.source_type,"filename":s.filename,"created_at":s.created_at.isoformat() if s.created_at else None}
 def procedure_out(p):
-    return {"id":p.id,"title":p.title,"description":p.description,"tools":json.loads(p.tools_json or "[]"),"warnings":json.loads(p.warnings_json or "[]"),"steps":json.loads(p.steps_json or "[]"),"source_id":p.source_id,"status":p.status,"rejection_note":p.rejection_note,"created_at":p.created_at.isoformat() if p.created_at else None,"updated_at":p.updated_at.isoformat() if p.updated_at else None}
+    return {"id":p.id,"title":p.title,"description":p.description,"tools":json.loads(p.tools_json or "[]"),"warnings":json.loads(p.warnings_json or "[]"),"steps":json.loads(p.steps_json or "[]"),"ar_config":parse_ar_config(getattr(p, "ar_config_json", None)),"source_id":p.source_id,"status":p.status,"rejection_note":p.rejection_note,"created_at":p.created_at.isoformat() if p.created_at else None,"updated_at":p.updated_at.isoformat() if p.updated_at else None}
 def make_chunks(db, source, entries):
     rows=[]
     for item in entries:
@@ -821,11 +838,16 @@ def _training_step_count(procedure):
 @app.put("/api/procedures/{procedure_id}")
 def update_procedure(procedure_id:int, body:ProcedureUpdate, db: Session=Depends(staff)):
     p = _current_procedure(db, procedure_id, body.expected_updated_at)
+    old_revision = revision_key(p.updated_at)
     if p.status=="approved":
         p.status="draft" # changing an approved SOP forces a new review
         for draft_version in db.query(VideoSOPDraftVersion).filter_by(procedure_id=p.id).all():
             draft_version.review_status = "draft"
-    p.title=body.title; p.description=body.description; p.tools_json=json.dumps(body.tools); p.warnings_json=json.dumps(body.warnings); p.steps_json=json.dumps([s.model_dump() for s in body.steps]); p.updated_at=datetime.now(timezone.utc)
+    p.title=body.title; p.description=body.description; p.tools_json=json.dumps(body.tools); p.warnings_json=json.dumps(body.warnings); p.steps_json=json.dumps([s.model_dump() for s in body.steps])
+    if body.ar_config is not None:
+        p.ar_config_json = json.dumps(normalize_ar_config(body.ar_config), ensure_ascii=False)
+    p.updated_at=datetime.now(timezone.utc)
+    sync_quiz_on_procedure_edit(db, p, old_revision, db.info["member"].id if "member" in db.info else None)
     for proposal in db.query(SOPImprovementProposal).filter_by(procedure_id=p.id).all():
         proposal.status = "draft"
     record_review(db, p, "edit")
@@ -842,11 +864,14 @@ def record_review(db, procedure, action):
 @app.post("/api/procedures/{procedure_id}/review")
 def review_procedure(procedure_id:int, body:ReviewRequest, db: Session=Depends(staff)):
     p = _current_procedure(db, procedure_id, body.expected_updated_at)
+    old_revision = revision_key(p.updated_at)
     action=body.action.lower().strip()
     if action not in {"approve","reject"}: raise HTTPException(400,"action must be approve or reject")
     if action == "approve":
         _training_step_count(p)
     p.status="approved" if action=="approve" else "rejected"; p.rejection_note=body.note if action=="reject" else ""; p.updated_at=datetime.now(timezone.utc)
+    if action == "approve":
+        sync_quiz_on_procedure_approve(db, p, old_revision)
     for proposal in db.query(SOPImprovementProposal).filter_by(procedure_id=p.id).all():
         proposal.status = "approved" if action == "approve" else "rejected"
         proposal.reviewer_note = body.note if action == "reject" else ""
@@ -858,53 +883,201 @@ def review_procedure(procedure_id:int, body:ReviewRequest, db: Session=Depends(s
 
 @app.get("/api/training/procedures")
 def published_procedures(db: Session=Depends(signed_in)):
+    member = db.info["member"]
     procedures = db.query(Procedure).filter_by(status="approved").order_by(Procedure.updated_at.desc()).all()
     # Return only this learner's latest save, independently of the history limit.
     from sqlalchemy import func
     latest = db.query(func.max(TrainingProgress.id)).filter(
-        TrainingProgress.member_id == db.info["member"].id).group_by(TrainingProgress.procedure_id)
+        TrainingProgress.member_id == member.id).group_by(TrainingProgress.procedure_id)
     saves = {r.procedure_id: r for r in db.query(TrainingProgress).filter(TrainingProgress.id.in_(latest))}
     results = []
     for procedure in procedures:
         row = saves.get(procedure.id)
         checkpoint = json.loads(row.checkpoint) if row and row.checkpoint and not row.completed else None
-        if checkpoint and checkpoint["revision"] != procedure.updated_at.isoformat():
+        if checkpoint and revision_key(checkpoint.get("revision")) != revision_key(procedure.updated_at):
             checkpoint = None
-        results.append({**procedure_out(procedure), "checkpoint": checkpoint})
+        active_quiz = get_active_quiz(db, procedure)
+        if checkpoint and checkpoint.get("quiz_id") not in (None, active_quiz.id if active_quiz else None):
+            # If the approved quiz changed on the same revision, keep step progress but reset stale quiz state.
+            checkpoint = {**checkpoint, "quiz_answers": {}, "attempt_id": None, "quiz_id": active_quiz.id if active_quiz else None}
+        results.append({
+            **procedure_out(procedure),
+            "checkpoint": checkpoint,
+            "assessment": quiz_for_learner(procedure, active_quiz),
+            "completion": learner_completion_summary(db, member, procedure),
+        })
     return results
 
 @app.post("/api/training/progress")
 def save_progress(body: ProgressRequest, db: Session = Depends(signed_in)):
+    member = db.info["member"]
+    # Idempotency for transport retries / duplicate taps without suppressing intentional new saves.
+    if body.client_save_id:
+        existing = (
+            db.query(TrainingProgress)
+            .filter_by(member_id=member.id, client_save_id=body.client_save_id)
+            .first()
+        )
+        if existing:
+            cert = db.query(TrainingCertificate).filter_by(progress_id=existing.id).first()
+            proc = db.get(Procedure, existing.procedure_id)
+            return {
+                "id": existing.id, "procedure_id": existing.procedure_id, "trainee_name": existing.trainee_name,
+                "completed_steps": existing.completed_steps, "total_steps": existing.total_steps,
+                "quiz_score": existing.quiz_score, "completed": existing.completed,
+                "procedure_revision": existing.procedure_revision, "quiz_id": existing.quiz_id,
+                "attempt_id": existing.attempt_id, "missed_concepts": json.loads(existing.missed_concepts_json or "[]"),
+                "replayed": True,
+                "certificate": certificate_out(cert, proc) if cert else None,
+            }
+
     procedure = _current_procedure(db, body.procedure_id, body.expected_updated_at, training=True)
     total = _training_step_count(procedure)
+    revision = revision_key(procedure.updated_at)
     if body.total_steps is not None and body.total_steps != total:
         raise HTTPException(409, "The step count has changed. Refresh and reopen the approved procedure.")
     if body.completed_steps > total:
         raise HTTPException(422, "Reviewed steps cannot exceed the approved step count.")
-    if body.completed and (body.completed_steps != total or body.quiz_score != 100):
-        raise HTTPException(422, "Review every step and pass the knowledge check to finish training.")
-    member = db.info["member"]
+
+    active_quiz = get_active_quiz(db, procedure)
+    submitted_score = body.quiz_score
+    attempt_row = None
+    missed_concepts = []
+    quiz_answers_for_checkpoint = {}
+
+    if active_quiz is not None:
+        pass_score = active_quiz.pass_score
+        if body.attempt_id is not None:
+            attempt_row = (
+                db.query(QuizAttempt)
+                .filter_by(
+                    id=body.attempt_id,
+                    member_id=member.id,
+                    procedure_id=procedure.id,
+                    procedure_revision=revision,
+                    quiz_id=active_quiz.id,
+                )
+                .first()
+            )
+            if not attempt_row:
+                raise HTTPException(422, "Submitted quiz attempt does not match the current approved assessment revision.")
+            server_score = attempt_row.score
+            passed = attempt_row.passed
+            missed_concepts = json.loads(attempt_row.missed_concepts_json or "[]")
+            quiz_answers_for_checkpoint = json.loads(attempt_row.answers_json or "{}")
+        elif body.quiz_answers:
+            graded = grade_quiz_submission(db, member, procedure, body.quiz_answers, quiz=active_quiz, persist=True)
+            attempt_row = db.get(QuizAttempt, graded["attempt_id"])
+            server_score = graded["score"]
+            passed = graded["passed"]
+            missed_concepts = graded["missed_concepts"]
+            quiz_answers_for_checkpoint = body.quiz_answers
+        else:
+            server_score = 0
+            passed = False
+
+        if submitted_score is not None and submitted_score != server_score:
+            raise HTTPException(422, "The quiz score does not match the server-verified assessment result.")
+        if body.reviewed_indices is None and (body.completed or server_score):
+            raise HTTPException(422, "Submit reviewed steps and the checked assessment to record a score.")
+        if body.completed and (body.completed_steps != total or not passed):
+            raise HTTPException(422, f"Review every step and achieve at least {pass_score}% on the assessment to complete training.")
+    else:
+        # Legacy single-question escalation assessment (backwards compatible with Phases 1–5).
+        pass_score = 100
+        if body.attempt_id is not None:
+            attempt_row = (
+                db.query(QuizAttempt)
+                .filter_by(
+                    id=body.attempt_id,
+                    member_id=member.id,
+                    procedure_id=procedure.id,
+                    procedure_revision=revision,
+                    quiz_id=None,
+                )
+                .first()
+            )
+            if not attempt_row:
+                raise HTTPException(422, "Submitted quiz attempt does not match the current approved revision.")
+            server_score = attempt_row.score
+            passed = attempt_row.passed
+            missed_concepts = json.loads(attempt_row.missed_concepts_json or "[]")
+            quiz_answers_for_checkpoint = json.loads(attempt_row.answers_json or "{}")
+            legacy_answer = quiz_answers_for_checkpoint.get(LEGACY_QUESTION_ID) or body.answer
+        elif body.quiz_answers:
+            graded = grade_quiz_submission(db, member, procedure, body.quiz_answers, quiz=None, persist=True)
+            attempt_row = db.get(QuizAttempt, graded["attempt_id"])
+            server_score = graded["score"]
+            passed = graded["passed"]
+            missed_concepts = graded["missed_concepts"]
+            quiz_answers_for_checkpoint = body.quiz_answers
+            legacy_answer = body.quiz_answers.get(LEGACY_QUESTION_ID) or body.answer
+        else:
+            legacy_answer = body.answer
+            server_score = 100 if legacy_answer == "escalate" else 0
+            passed = legacy_answer == "escalate"
+            if legacy_answer:
+                quiz_answers_for_checkpoint = {LEGACY_QUESTION_ID: legacy_answer}
+
+        expected_score = server_score
+        if submitted_score is not None and submitted_score != expected_score:
+            raise HTTPException(422, "The knowledge check does not match the submitted answer.")
+        if body.reviewed_indices is None and (body.completed or (submitted_score or 0) or server_score):
+            raise HTTPException(422, "Submit reviewed steps and the checked answer to record a score.")
+        if body.completed and (body.completed_steps != total or not passed):
+            raise HTTPException(422, "Review every step and pass the knowledge check to finish training.")
+
     checkpoint = None
-    if body.reviewed_indices is None and (body.completed or body.quiz_score):
-        raise HTTPException(422, "Submit reviewed steps and the checked answer to record a score.")
     if body.reviewed_indices is not None:
         indices = set(body.reviewed_indices)
         if (len(indices) != len(body.reviewed_indices) or len(indices) != body.completed_steps
                 or any(i < 0 or i >= total for i in indices) or not 0 <= body.step_index < total):
             raise HTTPException(422, "Invalid training checkpoint.")
-        if body.quiz_score != (100 if body.answer == "escalate" else 0):
-            raise HTTPException(422, "The knowledge check does not match the submitted answer.")
-        checkpoint = json.dumps(dict(revision=procedure.updated_at.isoformat(), reviewed=sorted(indices),
-                                     step=body.step_index, answer=body.answer))
+        checkpoint_data = dict(
+            revision=revision,
+            reviewed=sorted(indices),
+            step=body.step_index,
+            answer=body.answer if active_quiz is None else None,
+            quiz_id=active_quiz.id if active_quiz else None,
+            attempt_id=attempt_row.id if attempt_row else None,
+            quiz_answers=quiz_answers_for_checkpoint,
+            missed_concepts=missed_concepts,
+        )
+        checkpoint = json.dumps(checkpoint_data, ensure_ascii=False)
+
     row = TrainingProgress(
-        procedure_id=procedure.id, member_id=member.id, trainee_name=member.username, checkpoint=checkpoint,
-        completed_steps=body.completed_steps, total_steps=total,
-        quiz_score=body.quiz_score, completed=body.completed,
+        procedure_id=procedure.id,
+        member_id=member.id,
+        trainee_name=member.username,
+        checkpoint=checkpoint,
+        procedure_revision=revision,
+        quiz_id=active_quiz.id if active_quiz else None,
+        attempt_id=attempt_row.id if attempt_row else None,
+        client_save_id=body.client_save_id,
+        missed_concepts_json=json.dumps(missed_concepts, ensure_ascii=False),
+        completed_steps=body.completed_steps,
+        total_steps=total,
+        quiz_score=server_score,
+        completed=body.completed,
     )
     db.add(row)
+    db.flush()
+    cert = None
+    if body.completed:
+        cert = issue_certificate(db, member, procedure, row, active_quiz, pass_score)
     db.commit()
     db.refresh(row)
-    return {"id":row.id,"procedure_id":row.procedure_id,"trainee_name":row.trainee_name,"completed_steps":row.completed_steps,"total_steps":row.total_steps,"quiz_score":row.quiz_score,"completed":row.completed}
+    if cert:
+        db.refresh(cert)
+    return {
+        "id": row.id, "procedure_id": row.procedure_id, "trainee_name": row.trainee_name,
+        "completed_steps": row.completed_steps, "total_steps": row.total_steps,
+        "quiz_score": row.quiz_score, "completed": row.completed,
+        "procedure_revision": row.procedure_revision, "quiz_id": row.quiz_id,
+        "attempt_id": row.attempt_id, "missed_concepts": missed_concepts,
+        "replayed": False,
+        "certificate": certificate_out(cert, procedure) if cert else None,
+    }
 
 @app.get("/api/training/progress")
 def get_progress(db:Session=Depends(signed_in), mine: bool = False):
@@ -913,4 +1086,23 @@ def get_progress(db:Session=Depends(signed_in), mine: bool = False):
     if mine or member.role == "trainee":
         query = query.filter_by(member_id=member.id)
     rows = query.order_by(TrainingProgress.created_at.desc(), TrainingProgress.id.desc()).limit(100).all()
-    return [{"id":r.id,"procedure_id":r.procedure_id,"trainee_name":r.trainee_name,"completed_steps":r.completed_steps,"total_steps":r.total_steps,"quiz_score":r.quiz_score,"completed":r.completed,"created_at":r.created_at.isoformat() if r.created_at else None} for r in rows]
+    progress_ids = [r.id for r in rows]
+    certs = (
+        {c.progress_id: c.certificate_code for c in db.query(TrainingCertificate).filter(TrainingCertificate.progress_id.in_(progress_ids)).all()}
+        if progress_ids
+        else {}
+    )
+    return [
+        {
+            "id": r.id, "procedure_id": r.procedure_id, "trainee_name": r.trainee_name,
+            "completed_steps": r.completed_steps, "total_steps": r.total_steps,
+            "quiz_score": r.quiz_score, "completed": r.completed,
+            "procedure_revision": r.procedure_revision,
+            "quiz_id": r.quiz_id,
+            "attempt_id": r.attempt_id,
+            "missed_concepts": json.loads(r.missed_concepts_json or "[]"),
+            "certificate_code": certs.get(r.id),
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in rows
+    ]

@@ -12,8 +12,9 @@ It transforms technical manuals and training videos into searchable knowledge, g
 - **Video RAG:** Transcribe training videos, search timestamped transcript segments, and retrieve relevant instructions.
 - **AI-Assisted SOP Generation:** Convert source material into structured procedure drafts containing steps, tools, and warnings.
 - **Expert Review:** Edit, approve, or reject generated procedures before they become available for training.
-- **Mobile Training:** Access approved SOPs, navigate instructions, complete quizzes, and record training progress.
-- **AR Guidance:** Recognize a configured image target and display the selected procedure's current instruction and safety warning.
+- **Mobile Training & Procedure Assessments:** Access approved SOPs, complete revision-specific knowledge assessments graded server-side, practice missed concepts, sync checkpoints across devices, and earn revision-bound training completion records (certificates).
+- **AR Guidance:** Recognize a per-procedure compiled image target, display step progress, instruction, placement hint, and safety warning, or switch to a camera-free step-card view when tracking is unavailable.
+- **Training Dashboards:** View personal or organization-wide completion rates, active certificates, superseded revisions needing retraining, and frequently missed concepts.
 - **Multilingual Support:** English and Japanese options for supported question-answering and SOP-drafting workflows.
 
 See [Checking answers and reviewing SOP evidence](docs/AI_QUALITY.md) for source filters, bilingual examples, PDF page ranges and the limits of automated checks.
@@ -155,11 +156,13 @@ In **Account**, create a role-specific invitation and privately share the organi
 
 Sessions last eight hours. Changing your password signs out all your devices. Expo keeps the session in memory and prompts for sign-in on a fresh launch. Each organization has its own library, retrieval results, review log and training history. See [upgrade instructions](docs/SELF_HOSTING.md#upgrading-an-existing-pilot) before importing pre-account data.
 
-### Training records
+### Training records, assessments and certificates
 
-Select **Save training progress** on either device. A partial save restores the current step, reviewed steps and submitted quiz answer on the same approved revision. Reopen the library to resume. Completing a procedure or changing the approved revision starts the next attempt from the beginning. Each save remains a separate record.
+Staff can author revision-specific multiple-choice assessments (or draft them with the local model for mandatory human review) directly in **SOP review**. Answer keys remain server-side; learners receive only questions, server-graded scores, per-question remediation explanations, and personalized practice links back to the missed procedure steps. Procedures without a custom approved quiz continue to use the default safety-escalation check.
 
-Trainees see their own history in **Training library**. Reviewers can search the latest 100 organization saves by username, SOP or record number under **Overview → Training records**. **Account → Review history** shows the latest 100 edits and decisions with reviewer names and procedure snapshots. Training is self-reported practice and does not certify physical performance.
+Select **Save training progress** on either device. A partial save restores the current step, reviewed steps, and quiz answers on the same approved revision across web and Expo mobile. Retrying an interrupted save reuses the client save identifier to avoid duplicates, while each intentional save remains a separate historical record. Completing all steps and passing the active assessment issues a revision-bound **Training Completion Record (certificate)** with a unique code (`SB-CERT-...`). Updating an approved SOP supersedes earlier certificates and flags retraining needed. Administrators can verify or revoke organization certificates; certificate histories are never exposed publicly.
+
+Trainees see their own summary, certificates and history in **Training library** (and in the Expo mobile app). Reviewers see the organization training dashboard, certificate lookup, and latest 100 saves under **Overview**. **Account → Review history** records procedure edits, approvals, rejections, and quiz approvals. Training is self-reported practice and does not certify physical performance or equipment authorization.
 
 ## Project Structure
 
@@ -284,11 +287,20 @@ GitHub Actions runs these checks, exports the Expo iOS and Android bundles, and 
 | `GET` | `/api/sources` | Retrieve source records |
 | `POST` | `/api/procedures/draft/{source_id}` | Generate a draft SOP |
 | `GET` | `/api/procedures?status=draft` | Retrieve draft procedures |
-| `PUT` | `/api/procedures/{id}` | Update a procedure |
+| `PUT` | `/api/procedures/{id}` | Update a procedure and optional AR target config |
 | `POST` | `/api/procedures/{id}/review` | Approve or reject a procedure |
-| `GET` | `/api/training/procedures` | Retrieve approved training procedures |
-| `POST` | `/api/training/progress` | Save training progress |
+| `GET` / `PUT` | `/api/procedures/{id}/quiz` | Inspect or edit a draft procedure assessment |
+| `POST` | `/api/procedures/{id}/quiz/draft` | Draft assessment questions from procedure steps via local AI |
+| `POST` | `/api/procedures/{id}/quiz/approve` | Approve a reviewed procedure assessment |
+| `GET` | `/api/training/procedures` | Retrieve approved training procedures, checkpoints and learner-safe assessments |
+| `POST` | `/api/training/procedures/{id}/quiz/submit` | Grade learner assessment answers server-side with personalized practice feedback |
+| `POST` | `/api/training/progress` | Save training progress (idempotent via `client_save_id`) and issue certificate on completion |
 | `GET` | `/api/training/progress` | Retrieve the latest 100 training saves |
+| `GET` | `/api/training/certificates` | List personal or organization training completion certificates |
+| `GET` | `/api/training/certificates/{code}` | Verify an organization certificate by code |
+| `POST` | `/api/training/certificates/{code}/revoke` | Revoke a certificate with a recorded reason (administrator only) |
+| `GET` | `/api/training/dashboard` | Retrieve personal or organization training metrics and missed concepts |
+| `GET` | `/api/ar/targets` | List available compiled MindAR station targets |
 
 For procedure updates, reviews and progress saves, send the procedure's `updated_at` value unchanged as `expected_updated_at`. A stale revision returns HTTP 409. Refresh and reopen the procedure before trying again. The field is optional for older clients.
 

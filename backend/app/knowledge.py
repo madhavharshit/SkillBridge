@@ -9,7 +9,6 @@ from threading import RLock
 
 import faiss
 import numpy as np
-from sentence_transformers import SentenceTransformer
 from sqlalchemy.orm import Session
 
 from .config import EMBEDDING_MODEL
@@ -19,6 +18,7 @@ from .models import KnowledgeChunk, Source
 
 @lru_cache(maxsize=1)
 def get_embedder():
+    from sentence_transformers import SentenceTransformer
     return SentenceTransformer(EMBEDDING_MODEL)
 
 

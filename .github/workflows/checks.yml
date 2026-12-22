@@ -64,6 +64,7 @@ jobs:
           cache: npm
           cache-dependency-path: mobile/package-lock.json
       - run: npm ci
+      - run: npm test
       - run: npx --no-install expo export --platform ios --platform android
         env:
           EXPO_OFFLINE: '1'
